@@ -1630,14 +1630,89 @@ static isl_bool has_nested_unit_div(__isl_keep isl_basic_map *bmap,
  * Any constraint that would result in an integer division with nested
  * integer divisions and a unit coefficient is therefore also left untouched.
  */
+/* Is the sequence of "len" coefficients "ineq" congruent to "res"
+ * modulo some integer n > "sum", such that replacing "ineq" by
+ * (ineq - res) / n strictly reduces the L1 norm of its variable
+ * coefficients, introduces no new div variables or equality-pivot
+ * variables (which gauss/div-elimination could expand back up), and
+ * does not introduce a unit coefficient on any known integer division?
+ * If so, store this factor in "gcd" and return 1.
+ */
+static int is_generalized_residue(__isl_keep isl_basic_map *bmap,
+	isl_int *res, isl_int *ineq, isl_int sum, unsigned len,
+	unsigned v_div, unsigned n_div, isl_int *gcd)
+{
+	int j, e;
+	isl_int diff, norm_old, norm_new, tmp;
+	int ok = 0;
+
+	isl_int_init(diff);
+	isl_int_set_si(*gcd, 0);
+	for (j = 0; j < len; ++j) {
+		isl_int_sub(diff, ineq[1 + j], res[1 + j]);
+		if (isl_int_is_zero(diff))
+			continue;
+		/* Do not introduce a div variable that was not already in ineq. */
+		if (j >= (int)v_div && isl_int_is_zero(ineq[1 + j]))
+			goto done;
+		isl_int_gcd(*gcd, *gcd, diff);
+		if (isl_int_le(*gcd, sum))
+			goto done;
+	}
+	if (isl_int_is_zero(*gcd))
+		goto done;
+
+	/* Do not introduce a pivot variable of any equality in bmap->eq,
+	 * as isl_basic_map_gauss would substitute it back out and could cycle.
+	 */
+	for (e = 0; e < bmap->n_eq; ++e) {
+		int piv = isl_seq_last_non_zero(bmap->eq[e] + 1, len);
+		if (piv < 0)
+			continue;
+		if (isl_int_is_zero(ineq[1 + piv]) &&
+		    !isl_int_is_zero(res[1 + piv]))
+			goto done;
+	}
+
+	isl_int_init(norm_old);
+	isl_int_init(norm_new);
+	isl_int_init(tmp);
+	isl_int_set_si(norm_old, 0);
+	isl_int_set_si(norm_new, 0);
+	ok = 1;
+	for (j = 0; j < len; ++j) {
+		isl_int_abs(tmp, ineq[1 + j]);
+		isl_int_add(norm_old, norm_old, tmp);
+		isl_int_sub(diff, ineq[1 + j], res[1 + j]);
+		isl_int_abs(diff, diff);
+		isl_int_divexact(tmp, diff, *gcd);
+		isl_int_add(norm_new, norm_new, tmp);
+		if (j >= (int)v_div && j < (int)(v_div + n_div) &&
+		    !isl_int_is_zero(bmap->div[j - v_div][0]) &&
+		    isl_int_is_one(tmp)) {
+			ok = 0;
+			break;
+		}
+	}
+	if (ok && !isl_int_lt(norm_new, norm_old))
+		ok = 0;
+	isl_int_clear(norm_old);
+	isl_int_clear(norm_new);
+	isl_int_clear(tmp);
+done:
+	isl_int_clear(diff);
+	return ok;
+}
+
 static __isl_give isl_basic_map *check_for_residues(
 	__isl_take isl_basic_map *bmap, int k, int l, isl_int sum,
 	int *progress)
 {
 	int i;
-	int p;
+	int p, p_small;
 	isl_ctx *ctx;
-	isl_bool rat;
+	isl_bool rat, k_is_div, l_is_div, divs_known;
+	int allow_gen;
 	isl_size n_ineq, total, v_div, n_div;
 
 	rat = isl_basic_map_is_rational(bmap);
@@ -1656,39 +1731,75 @@ static __isl_give isl_basic_map *check_for_residues(
 
 	ctx = isl_basic_map_get_ctx(bmap);
 	p = isl_seq_last_non_zero(bmap->ineq[k] + 1, total);
+	k_is_div = is_div_constraint(bmap, k, v_div, n_div);
+	l_is_div = is_div_constraint(bmap, l, v_div, n_div);
+	divs_known = isl_basic_map_divs_known(bmap);
+	if (k_is_div < 0 || l_is_div < 0 || divs_known < 0)
+		return isl_basic_map_free(bmap);
+	allow_gen = !((k_is_div || l_is_div) && divs_known);
+	p_small = -1;
+	if (allow_gen) {
+		for (i = total - 1; i >= 0; --i) {
+			if (!isl_int_is_zero(bmap->ineq[k][1 + i]) &&
+			    isl_int_abs_ge(sum, bmap->ineq[k][1 + i])) {
+				p_small = i;
+				break;
+			}
+		}
+	}
 	for (i = 0; i < n_ineq; ++i) {
 		isl_bool skip;
-		int c;
+		int c = -1;
+		int exact = 0;
 
 		if (i == k || i == l)
-			continue;
-		if (isl_int_is_zero(bmap->ineq[i][1 + p]))
 			continue;
 		skip = is_div_constraint(bmap, i, v_div, n_div);
 		if (skip < 0)
 			return isl_basic_map_free(bmap);
 		if (skip)
 			continue;
-		if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[k][1 + p]))
-			c = k;
-		else if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[l][1 + p]))
-			c = l;
-		else
+		if (!isl_int_is_zero(bmap->ineq[i][1 + p])) {
+			if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[k][1 + p]) &&
+			    is_residue(bmap->ineq[k], bmap->ineq[i], sum, total,
+					&ctx->normalize_gcd)) {
+				c = k;
+				exact = 1;
+			} else if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[l][1 + p]) &&
+			    is_residue(bmap->ineq[l], bmap->ineq[i], sum, total,
+					&ctx->normalize_gcd)) {
+				c = l;
+				exact = 1;
+			}
+		}
+		if (c < 0 && p_small >= 0 && !isl_int_is_zero(bmap->ineq[i][1 + p_small])) {
+			if (is_generalized_residue(bmap, bmap->ineq[k],
+				bmap->ineq[i], sum, total, v_div, n_div,
+				&ctx->normalize_gcd) &&
+			    !residue_exceeded(bmap->ineq[i][0], bmap->ineq[k][0],
+				ctx->normalize_gcd, sum))
+				c = k;
+			else if (is_generalized_residue(bmap, bmap->ineq[l],
+				bmap->ineq[i], sum, total, v_div, n_div,
+				&ctx->normalize_gcd) &&
+			    !residue_exceeded(bmap->ineq[i][0], bmap->ineq[l][0],
+				ctx->normalize_gcd, sum))
+				c = l;
+		}
+		if (c < 0)
 			continue;
 
-		if (!is_residue(bmap->ineq[c], bmap->ineq[i], sum, total,
-				&ctx->normalize_gcd))
-			continue;
-
-		skip = has_nested_unit_div(bmap, c, i, v_div, n_div,
-					ctx->normalize_gcd);
-		if (skip < 0)
-			return isl_basic_map_free(bmap);
-		if (skip)
-			continue;
-		if (residue_exceeded(bmap->ineq[i][0], bmap->ineq[c][0],
-				    ctx->normalize_gcd, sum))
-			continue;
+		if (exact) {
+			skip = has_nested_unit_div(bmap, c, i, v_div, n_div,
+						ctx->normalize_gcd);
+			if (skip < 0)
+				return isl_basic_map_free(bmap);
+			if (skip)
+				continue;
+			if (residue_exceeded(bmap->ineq[i][0], bmap->ineq[c][0],
+					    ctx->normalize_gcd, sum))
+				continue;
+		}
 
 		isl_seq_sub(bmap->ineq[i], bmap->ineq[c], 1 + total);
 		bmap = scale_down_inequality(bmap, i, ctx->normalize_gcd,
