@@ -479,6 +479,23 @@ static isl_bool ok_to_eliminate_div(__isl_keep isl_basic_map *bmap, isl_int *eq,
 	if (last_div < 0 || last_div <= div)
 		return isl_bool_true;
 
+	if (!isl_int_is_zero(bmap->div[div][0])) {
+		int n_unk = 0;
+		for (k = 0; k <= last_div; ++k) {
+			if (k == (int)div)
+				continue;
+			if (!isl_int_is_zero(bmap->div[k][0]))
+				continue;
+			if (isl_int_is_zero(eq[1 + v_div + k]))
+				continue;
+			n_unk++;
+			if (n_unk >= 2 ||
+			    isl_int_is_one(eq[1 + v_div + k]) ||
+			    isl_int_is_negone(eq[1 + v_div + k]))
+				return isl_bool_false;
+		}
+	}
+
 	for (k = 0; k <= last_div; ++k) {
 		if (isl_int_is_zero(bmap->div[k][0]))
 			continue;
@@ -1855,6 +1872,383 @@ static __isl_give isl_basic_map *check_for_div_constraints(
 	return bmap;
 }
 
+/* Given two opposite inequality constraints "k" and "l" of an integer
+ * basic map with sum = ineq[k][0] + ineq[l][0] > 0:
+ *
+ *	0 <= c_k + a^T x <= sum
+ *
+ * If two or more unknown integer divisions appear in "k" and the gcd g
+ * of their coefficients satisfies g > sum, then splitting every variable
+ * coefficient as a_v = g * q_v + r_v (with 0 <= r_v < g) gives r_v = 0
+ * for every unknown integer division, so:
+ *
+ *	Q(x) = sum_v q_v x_v = floor((c_l - sum_v r_v x_v) / g)
+ *
+ * depends on no unknown integer divisions.  Introduce this known integer
+ * division (or constant if all r_v = 0), add the equality Q(x) = e_new,
+ * and replace g * Q(x) by g * e_new in constraints "k" and "l".
+ * Set *extracted to 1 if a transformation was performed.
+ */
+static __isl_give isl_basic_map *extract_unknown_div_gcd_equality(
+	__isl_take isl_basic_map *bmap, int k, int l, isl_int sum,
+	int *extracted)
+{
+	int i;
+	int n_unk = 0;
+	int any_rem = 0;
+	unsigned o_div;
+	isl_size total;
+	isl_int g, q, r;
+	isl_vec *qv = NULL, *rv = NULL;
+	isl_int ck, cl;
+
+	if (!bmap || isl_basic_map_is_rational(bmap))
+		return bmap;
+	if (bmap->n_div < 2)
+		return bmap;
+
+	o_div = isl_basic_map_offset(bmap, isl_dim_div);
+	total = isl_basic_map_dim(bmap, isl_dim_all);
+	if (total < 0)
+		return isl_basic_map_free(bmap);
+
+	isl_int_init(g);
+	isl_int_set_si(g, 0);
+	for (i = 0; i < bmap->n_div; ++i) {
+		if (!isl_int_is_zero(bmap->div[i][0]))
+			continue;
+		if (isl_int_is_zero(bmap->ineq[k][o_div + i]))
+			continue;
+		n_unk++;
+		isl_int_gcd(g, g, bmap->ineq[k][o_div + i]);
+		if (isl_int_le(g, sum)) {
+			isl_int_clear(g);
+			return bmap;
+		}
+	}
+	if (n_unk < 2 || isl_int_le(g, sum)) {
+		isl_int_clear(g);
+		return bmap;
+	}
+
+	/* Reject if any known div appearing in constraint k depends
+	 * (directly or transitively) on an unknown div.  Otherwise
+	 * e_new or a dependent known div could sort after the unknown
+	 * divs, causing isl_basic_map_gauss to pivot on e_new and cycle.
+	 */
+	{
+		unsigned char *dep_unk;
+		int changed = 1;
+
+		dep_unk = isl_calloc_array(bmap->ctx, unsigned char,
+					   bmap->n_div);
+		if (!dep_unk) {
+			isl_int_clear(g);
+			return isl_basic_map_free(bmap);
+		}
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_is_zero(bmap->div[i][0]))
+				dep_unk[i] = 1;
+		}
+		while (changed) {
+			int j;
+			changed = 0;
+			for (i = 0; i < bmap->n_div; ++i) {
+				if (dep_unk[i])
+					continue;
+				for (j = 0; j < bmap->n_div; ++j) {
+					if (!dep_unk[j])
+						continue;
+					if (!isl_int_is_zero(
+						bmap->div[i][1 + o_div + j])) {
+						dep_unk[i] = 1;
+						changed = 1;
+						break;
+					}
+				}
+			}
+		}
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_is_zero(bmap->div[i][0]))
+				continue;
+			if (dep_unk[i] &&
+			    !isl_int_is_zero(bmap->ineq[k][o_div + i])) {
+				free(dep_unk);
+				isl_int_clear(g);
+				return bmap;
+			}
+		}
+		free(dep_unk);
+	}
+
+	qv = isl_vec_alloc(bmap->ctx, total);
+	rv = isl_vec_alloc(bmap->ctx, total);
+	if (!qv || !rv) {
+		isl_int_clear(g);
+		isl_vec_free(qv);
+		isl_vec_free(rv);
+		return isl_basic_map_free(bmap);
+	}
+	isl_int_init(q);
+	isl_int_init(r);
+	isl_int_init(ck);
+	isl_int_init(cl);
+	isl_int_set(ck, bmap->ineq[k][0]);
+	isl_int_set(cl, bmap->ineq[l][0]);
+	for (i = 0; i < total; ++i) {
+		isl_int_fdiv_q(qv->el[i], bmap->ineq[k][1 + i], g);
+		isl_int_fdiv_r(rv->el[i], bmap->ineq[k][1 + i], g);
+		if (!isl_int_is_zero(rv->el[i]))
+			any_rem = 1;
+	}
+
+	if (!any_rem) {
+		/* Q(x) = floor(c_l / g), valid iff (c_l mod g) <= sum. */
+		isl_int_fdiv_q(q, cl, g);
+		isl_int_fdiv_r(r, cl, g);
+		if (isl_int_gt(r, sum)) {
+			bmap = isl_basic_map_set_to_empty(bmap);
+		} else {
+			int e;
+			bmap = isl_basic_map_extend(bmap, 0, 1, 0);
+			if (!bmap)
+				goto done;
+			e = isl_basic_map_alloc_equality(bmap);
+			if (e < 0) {
+				bmap = isl_basic_map_free(bmap);
+				goto done;
+			}
+			isl_int_neg(bmap->eq[e][0], q);
+			isl_seq_cpy(bmap->eq[e] + 1, qv->el, total);
+			if (k > l) {
+				isl_basic_map_drop_inequality(bmap, k);
+				isl_basic_map_drop_inequality(bmap, l);
+			} else {
+				isl_basic_map_drop_inequality(bmap, l);
+				isl_basic_map_drop_inequality(bmap, k);
+			}
+		}
+		*extracted = 1;
+		goto done;
+	}
+
+	/* Allocate a new known div e_new = floor((c_l - r^T x) / g),
+	 * add equality Q(x) - e_new = 0, and substitute g * Q(x) -> g * e_new
+	 * in inequalities k and l.
+	 */
+	bmap = isl_basic_map_extend(bmap, 1, 1, 2);
+	if (!bmap)
+		goto done;
+	isl_vec_free(bmap->sample);
+	bmap->sample = NULL;
+	{
+		int d, e;
+		d = isl_basic_map_alloc_div(bmap);
+		if (d < 0) {
+			bmap = isl_basic_map_free(bmap);
+			goto done;
+		}
+		for (i = 0; i < bmap->n_eq; ++i)
+			isl_int_set_si(bmap->eq[i][1 + total], 0);
+		for (i = 0; i < bmap->n_ineq; ++i)
+			isl_int_set_si(bmap->ineq[i][1 + total], 0);
+		for (i = 0; i < d; ++i)
+			isl_int_set_si(bmap->div[i][2 + total], 0);
+
+		isl_int_set(bmap->div[d][0], g);
+		isl_int_set(bmap->div[d][1], cl);
+		isl_seq_neg(bmap->div[d] + 2, rv->el, total);
+		isl_int_set_si(bmap->div[d][2 + total], 0);
+
+		e = isl_basic_map_alloc_equality(bmap);
+		if (e < 0) {
+			bmap = isl_basic_map_free(bmap);
+			goto done;
+		}
+		isl_int_set_si(bmap->eq[e][0], 0);
+		isl_seq_cpy(bmap->eq[e] + 1, qv->el, total);
+		isl_int_set_si(bmap->eq[e][1 + total], -1);
+
+		isl_int_set(bmap->ineq[k][0], ck);
+		isl_seq_cpy(bmap->ineq[k] + 1, rv->el, total);
+		isl_int_set(bmap->ineq[k][1 + total], g);
+
+		isl_int_set(bmap->ineq[l][0], cl);
+		isl_seq_neg(bmap->ineq[l] + 1, rv->el, total);
+		isl_int_neg(bmap->ineq[l][1 + total], g);
+
+		bmap = isl_basic_map_add_div_constraints(bmap, d);
+		/* Sort known divs before unknown divs so that
+		 * isl_basic_map_gauss pivots on an unknown div rather than
+		 * substituting e_new back into the inequalities.
+		 */
+		bmap = isl_basic_map_sort_divs(bmap);
+	}
+	*extracted = 1;
+done:
+	isl_int_clear(ck);
+	isl_int_clear(cl);
+	isl_int_clear(q);
+	isl_int_clear(r);
+	isl_int_clear(g);
+	isl_vec_free(qv);
+	isl_vec_free(rv);
+	return bmap;
+}
+
+/* Scan opposite inequality pairs of "bmap" (after standard div detection
+ * and duplicate-div merging have reached fixpoint) for a pair with
+ * >= 2 unknown divs whose coefficients share gcd g > sum, preferring a pair
+ * with a unit quotient coefficient (|a_u| == g) and minimal L1 quotient norm
+ * on the unknown divs.
+ */
+static __isl_give isl_basic_map *extract_unknown_div_gcd_equalities(
+	__isl_take isl_basic_map *bmap, int *progress)
+{
+	struct isl_constraint_index ci;
+	int k, l, h, i;
+	int best_k = -1, best_l = -1, best_unit = 0;
+	unsigned o_div;
+	isl_size total;
+	unsigned char *dep_unk = NULL;
+	isl_int sum, best_sum, g, q_norm, best_norm, tmp;
+	int changed = 1;
+	int extracted = 0;
+
+	if (!bmap || isl_basic_map_is_rational(bmap))
+		return bmap;
+	if (bmap->n_div < 2 || bmap->n_ineq < 2 ||
+	    isl_basic_map_divs_known(bmap))
+		return bmap;
+
+	o_div = isl_basic_map_offset(bmap, isl_dim_div);
+	total = isl_basic_map_dim(bmap, isl_dim_all);
+	if (total < 0)
+		return isl_basic_map_free(bmap);
+
+	/* Mark unknown divs and any known divs transitively depending on
+	 * them so we never create a known div that sorts after unknown divs.
+	 */
+	dep_unk = isl_calloc_array(bmap->ctx, unsigned char, bmap->n_div);
+	if (!dep_unk)
+		return isl_basic_map_free(bmap);
+	for (i = 0; i < bmap->n_div; ++i) {
+		if (isl_int_is_zero(bmap->div[i][0]))
+			dep_unk[i] = 1;
+	}
+	while (changed) {
+		int j;
+		changed = 0;
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (dep_unk[i])
+				continue;
+			for (j = 0; j < bmap->n_div; ++j) {
+				if (!dep_unk[j])
+					continue;
+				if (!isl_int_is_zero(
+					bmap->div[i][1 + o_div + j])) {
+					dep_unk[i] = 1;
+					changed = 1;
+					break;
+				}
+			}
+		}
+	}
+
+	if (create_constraint_index(&ci, bmap) < 0) {
+		free(dep_unk);
+		return bmap;
+	}
+	for (k = 0; k < bmap->n_ineq; ++k) {
+		h = hash_index(&ci, bmap, k);
+		if (!ci.index[h])
+			ci.index[h] = &bmap->ineq[k];
+	}
+
+	isl_int_init(sum);
+	isl_int_init(best_sum);
+	isl_int_init(g);
+	isl_int_init(q_norm);
+	isl_int_init(best_norm);
+	isl_int_init(tmp);
+
+	for (k = 0; k < bmap->n_ineq - 1; ++k) {
+		int n_unk = 0, bad = 0, has_unit = 0;
+
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		h = hash_index(&ci, bmap, k);
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		if (!ci.index[h])
+			continue;
+		l = ci.index[h] - &bmap->ineq[0];
+		if (l <= k)
+			continue;
+		isl_int_add(sum, bmap->ineq[k][0], bmap->ineq[l][0]);
+		if (!isl_int_is_pos(sum))
+			continue;
+
+		isl_int_set_si(g, 0);
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_is_zero(bmap->ineq[k][o_div + i]))
+				continue;
+			if (!isl_int_is_zero(bmap->div[i][0])) {
+				if (dep_unk[i]) {
+					bad = 1;
+					break;
+				}
+				continue;
+			}
+			n_unk++;
+			isl_int_gcd(g, g, bmap->ineq[k][o_div + i]);
+			if (isl_int_le(g, sum)) {
+				bad = 1;
+				break;
+			}
+		}
+		if (bad || n_unk < 2 || isl_int_le(g, sum))
+			continue;
+
+		isl_int_set_si(q_norm, 0);
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (!isl_int_is_zero(bmap->div[i][0]))
+				continue;
+			if (isl_int_is_zero(bmap->ineq[k][o_div + i]))
+				continue;
+			isl_int_abs(tmp, bmap->ineq[k][o_div + i]);
+			if (isl_int_eq(tmp, g))
+				has_unit = 1;
+			isl_int_divexact(tmp, tmp, g);
+			isl_int_add(q_norm, q_norm, tmp);
+		}
+		if (best_k < 0 || has_unit > best_unit ||
+		    (has_unit == best_unit && isl_int_lt(q_norm, best_norm))) {
+			best_k = k;
+			best_l = l;
+			best_unit = has_unit;
+			isl_int_set(best_sum, sum);
+			isl_int_set(best_norm, q_norm);
+		}
+	}
+
+	constraint_index_free(&ci);
+	free(dep_unk);
+
+	if (best_k >= 0) {
+		bmap = extract_unknown_div_gcd_equality(bmap, best_k, best_l,
+							best_sum, &extracted);
+		if (extracted)
+			mark_progress(progress);
+	}
+
+	isl_int_clear(sum);
+	isl_int_clear(best_sum);
+	isl_int_clear(g);
+	isl_int_clear(q_norm);
+	isl_int_clear(best_norm);
+	isl_int_clear(tmp);
+	return bmap;
+}
+
 /* Look for pairs of divs u1, u2 (known or unknown) that are each tightly
  * pinned by opposite inequality pairs with the same modulus d > sum and the
  * same (or opposite) affine expression f(x) in the remaining variables:
@@ -2353,6 +2747,9 @@ __isl_give isl_basic_map *isl_basic_map_simplify(__isl_take isl_basic_map *bmap)
 								&progress, 1);
 		if (!progress)
 			bmap = dedup_divs(bmap, &progress);
+		if (!progress)
+			bmap = extract_unknown_div_gcd_equalities(bmap,
+								&progress);
 	}
 	return bmap;
 }
