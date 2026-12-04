@@ -6452,16 +6452,367 @@ error:
  * The call to isl_basic_map_simplify makes sure the explicit
  * representation for a_1' is extracted from the equality constraint.
  */
+/* Compute the dot product of columns "a" and "b" of square matrix "T".
+ */
+static void mat_col_dot(__isl_keep isl_mat *T, int a, int b, isl_int *res)
+{
+	int r;
+
+	isl_int_set_si(*res, 0);
+	for (r = 0; r < T->n_row; ++r)
+		isl_int_addmul(*res, T->row[r][a], T->row[r][b]);
+}
+
+/* Subtract q * col[b] from col[a] in matrix "T".
+ */
+static void mat_col_submul(__isl_keep isl_mat *T, int a, int b, isl_int q)
+{
+	int r;
+
+	for (r = 0; r < T->n_row; ++r)
+		isl_int_submul(T->row[r][a], q, T->row[r][b]);
+}
+
+/* Size-reduce column "a" of "T" against column "b" (b != a) using
+ * exact integer nearest-integer rounding.  Return 1 if col[a] changed.
+ */
+static int mat_col_reduce(__isl_keep isl_mat *T, int a, int b)
+{
+	isl_int num, den, num2, den2, q;
+	int changed = 0;
+
+	isl_int_init(num);
+	isl_int_init(den);
+	mat_col_dot(T, b, b, &den);
+	if (isl_int_is_zero(den)) {
+		isl_int_clear(num);
+		isl_int_clear(den);
+		return 0;
+	}
+	mat_col_dot(T, a, b, &num);
+	isl_int_init(num2);
+	isl_int_init(den2);
+	isl_int_init(q);
+	isl_int_mul_ui(num2, num, 2);
+	isl_int_add(num2, num2, den);
+	isl_int_mul_ui(den2, den, 2);
+	isl_int_fdiv_q(q, num2, den2);
+	if (!isl_int_is_zero(q)) {
+		mat_col_submul(T, a, b, q);
+		changed = 1;
+	}
+	isl_int_clear(num);
+	isl_int_clear(den);
+	isl_int_clear(num2);
+	isl_int_clear(den2);
+	isl_int_clear(q);
+	return changed;
+}
+
+/* Return 1 if column "c" of "T" is a standard unit vector (+/- e_r).
+ */
+static int mat_col_is_unit(__isl_keep isl_mat *T, int c)
+{
+	int r, nnz = 0;
+
+	for (r = 0; r < T->n_row; ++r) {
+		if (isl_int_is_zero(T->row[r][c]))
+			continue;
+		if (!isl_int_is_one(T->row[r][c]) &&
+		    !isl_int_is_negone(T->row[r][c]))
+			return 0;
+		nnz++;
+		if (nnz > 1)
+			return 0;
+	}
+	return nnz == 1;
+}
+
+/* Recompute exact integer Gram-Schmidt quantities d[0..m] and
+ * lam[i][j] (0 <= j < i < m) for active columns act[0..m-1] of "T".
+ */
+static void lll_recompute_gs(__isl_keep isl_mat *T, const int *act, int m,
+	isl_int *d, isl_int **lam)
+{
+	int i, j, p;
+	isl_int u, t;
+
+	isl_int_init(u);
+	isl_int_init(t);
+	isl_int_set_si(d[0], 1);
+	for (i = 0; i < m; ++i) {
+		for (j = 0; j <= i; ++j) {
+			mat_col_dot(T, act[i], act[j], &u);
+			for (p = 0; p < j; ++p) {
+				isl_int_mul(u, u, d[p + 1]);
+				isl_int_mul(t, lam[i][p], lam[j][p]);
+				isl_int_sub(u, u, t);
+				isl_int_divexact(u, u, d[p]);
+			}
+			if (j < i)
+				isl_int_set(lam[i][j], u);
+			else
+				isl_int_set(d[i + 1], u);
+		}
+	}
+	isl_int_clear(u);
+	isl_int_clear(t);
+}
+
+/* Compute the maximum absolute entry of matrix "T".
+ */
+static void mat_max_abs(__isl_keep isl_mat *T, isl_int *res)
+{
+	int r, c;
+	isl_int tmp;
+
+	isl_int_init(tmp);
+	isl_int_set_si(*res, 0);
+	for (r = 0; r < T->n_row; ++r) {
+		for (c = 0; c < T->n_col; ++c) {
+			isl_int_abs(tmp, T->row[r][c]);
+			if (isl_int_gt(tmp, *res))
+				isl_int_set(*res, tmp);
+		}
+	}
+	isl_int_clear(tmp);
+}
+
+/* Reduce the active (non-unit) columns of a unimodular completion inverse T
+ * (where v * T = e_0) using unimodular column operations on the active
+ * nullspace columns in 1..k-1 (leaving untouched unit-vector columns in place)
+ * and reducing column 0 modulo those active nullspace columns.
+ *
+ * Only apply the reduction when T has large entries (> 16) and reduction
+ * meaningfully decreases the maximum entry, so already-small sparse
+ * unimodular completions are left untouched.
+ *
+ * This preserves det(T) = +/- 1 and v * T = [1, 0, ..., 0] identically while
+ * keeping the transformed constraints small and well-conditioned.
+ */
+static __isl_give isl_mat *reduce_unimodular_completion(__isl_take isl_mat *T)
+{
+	int k, m, i, j, p, pass, steps;
+	int *act = NULL;
+	isl_int *d = NULL;
+	isl_int **lam = NULL;
+	isl_int max_before, max_after;
+	isl_mat *orig = NULL;
+
+	if (!T || T->n_col <= 1)
+		return T;
+
+	isl_int_init(max_before);
+	mat_max_abs(T, &max_before);
+	if (isl_int_cmp_si(max_before, 16) <= 0) {
+		isl_int_clear(max_before);
+		return T;
+	}
+
+	orig = isl_mat_copy(T);
+	T = isl_mat_cow(T);
+	if (!orig || !T) {
+		isl_int_clear(max_before);
+		isl_mat_free(orig);
+		return isl_mat_free(T);
+	}
+
+	k = T->n_col;
+	act = isl_alloc_array(T->ctx, int, k);
+	if (!act) {
+		isl_int_clear(max_before);
+		isl_mat_free(orig);
+		return isl_mat_free(T);
+	}
+	m = 0;
+	for (j = 1; j < k; ++j) {
+		if (!mat_col_is_unit(T, j))
+			act[m++] = j;
+	}
+	if (m == 0) {
+		free(act);
+		isl_int_clear(max_before);
+		isl_mat_free(orig);
+		return T;
+	}
+
+	/* Exact pairwise reduction on active nullspace columns. */
+	if (m >= 2) {
+		for (pass = 0; pass < 4 * m; ++pass) {
+			int changed = 0;
+			for (i = 0; i < m; ++i) {
+				for (j = 0; j < m; ++j) {
+					if (i == j)
+						continue;
+					if (mat_col_reduce(T, act[i], act[j]))
+						changed = 1;
+				}
+			}
+			if (!changed)
+				break;
+		}
+	}
+
+	/* Exact integer LLL on active nullspace columns for moderate dim. */
+	if (m >= 2 && m <= 10) {
+		isl_int q, num2, den2, lhs, rhs, t;
+		int c = 1;
+
+		d = isl_alloc_array(T->ctx, isl_int, m + 1);
+		lam = isl_calloc_array(T->ctx, isl_int *, m);
+		if (!d || !lam) {
+			free(d);
+			free(lam);
+			d = NULL;
+			lam = NULL;
+			goto lll_cleanup;
+		}
+		for (i = 0; i <= m; ++i)
+			isl_int_init(d[i]);
+		for (i = 0; i < m; ++i) {
+			lam[i] = isl_alloc_array(T->ctx, isl_int, m);
+			if (!lam[i])
+				goto lll_cleanup;
+			for (j = 0; j < m; ++j)
+				isl_int_init(lam[i][j]);
+		}
+
+		isl_int_init(q);
+		isl_int_init(num2);
+		isl_int_init(den2);
+		isl_int_init(lhs);
+		isl_int_init(rhs);
+		isl_int_init(t);
+
+		lll_recompute_gs(T, act, m, d, lam);
+		steps = 0;
+		while (c < m && steps < 128) {
+			/* Size-reduce active column c against c - 1. */
+			isl_int_abs(t, lam[c][c - 1]);
+			isl_int_mul_ui(t, t, 2);
+			if (isl_int_gt(t, d[c])) {
+				isl_int_mul_ui(num2, lam[c][c - 1], 2);
+				isl_int_add(num2, num2, d[c]);
+				isl_int_mul_ui(den2, d[c], 2);
+				isl_int_fdiv_q(q, num2, den2);
+				if (!isl_int_is_zero(q)) {
+					mat_col_submul(T, act[c], act[c - 1], q);
+					isl_int_submul(lam[c][c - 1], q, d[c]);
+					for (p = 0; p < c - 1; ++p)
+						isl_int_submul(lam[c][p], q,
+							       lam[c - 1][p]);
+				}
+			}
+
+			/* Lovasz condition: 4*(d[c+1]*d[c-1] + lam[c][c-1]^2) < 3*d[c]^2 */
+			isl_int_mul(lhs, d[c + 1], d[c - 1]);
+			isl_int_mul(t, lam[c][c - 1], lam[c][c - 1]);
+			isl_int_add(lhs, lhs, t);
+			isl_int_mul_ui(lhs, lhs, 4);
+			isl_int_mul(rhs, d[c], d[c]);
+			isl_int_mul_ui(rhs, rhs, 3);
+			if (isl_int_lt(lhs, rhs)) {
+				T = isl_mat_swap_cols(T, act[c - 1], act[c]);
+				if (!T)
+					break;
+				lll_recompute_gs(T, act, m, d, lam);
+				if (c > 1)
+					c--;
+				steps++;
+			} else {
+				/* Size-reduce against earlier active cols c-2..0. */
+				for (j = c - 2; j >= 0; --j) {
+					isl_int_abs(t, lam[c][j]);
+					isl_int_mul_ui(t, t, 2);
+					if (isl_int_gt(t, d[j + 1])) {
+						isl_int_mul_ui(num2, lam[c][j], 2);
+						isl_int_add(num2, num2, d[j + 1]);
+						isl_int_mul_ui(den2, d[j + 1], 2);
+						isl_int_fdiv_q(q, num2, den2);
+						if (!isl_int_is_zero(q)) {
+							mat_col_submul(T, act[c],
+								       act[j], q);
+							isl_int_submul(lam[c][j],
+								       q, d[j + 1]);
+							for (p = 0; p < j; ++p)
+								isl_int_submul(
+									lam[c][p], q,
+									lam[j][p]);
+						}
+					}
+				}
+				c++;
+			}
+		}
+
+		isl_int_clear(q);
+		isl_int_clear(num2);
+		isl_int_clear(den2);
+		isl_int_clear(lhs);
+		isl_int_clear(rhs);
+		isl_int_clear(t);
+
+lll_cleanup:
+		if (lam) {
+			for (i = 0; i < m; ++i) {
+				if (lam[i]) {
+					for (j = 0; j < m; ++j)
+						isl_int_clear(lam[i][j]);
+					free(lam[i]);
+				}
+			}
+			free(lam);
+		}
+		if (d) {
+			for (i = 0; i <= m; ++i)
+				isl_int_clear(d[i]);
+			free(d);
+		}
+		if (!T) {
+			free(act);
+			isl_int_clear(max_before);
+			isl_mat_free(orig);
+			return NULL;
+		}
+	}
+
+	/* Reduce column 0 against the shortened active nullspace columns. */
+	for (pass = 0; pass < 4 * m; ++pass) {
+		int changed = 0;
+		for (j = 0; j < m; ++j) {
+			if (mat_col_reduce(T, 0, act[j]))
+				changed = 1;
+		}
+		if (!changed)
+			break;
+	}
+
+	free(act);
+	isl_int_init(max_after);
+	mat_max_abs(T, &max_after);
+	isl_int_mul_ui(max_after, max_after, 2);
+	if (isl_int_gt(max_after, max_before)) {
+		isl_mat_free(T);
+		T = orig;
+	} else {
+		isl_mat_free(orig);
+	}
+	isl_int_clear(max_after);
+	isl_int_clear(max_before);
+	return T;
+}
+
 __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 	__isl_take isl_basic_map *bmap)
 {
 	int first;
-	int i;
+	int i, best_i = -1, best_l = -1;
 	unsigned o_div;
 	isl_size n_div;
 	int l;
 	isl_ctx *ctx;
 	isl_mat *T;
+	isl_int best_norm, norm, tmp;
 
 	if (!bmap)
 		return NULL;
@@ -6482,7 +6833,14 @@ __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 	if (n_div < 0)
 		return isl_basic_map_free(bmap);
 
+	/* Pick the equality involving >= 2 unknown divs with the smallest
+	 * L1 norm on the unknown divs so unimodular completion stays small.
+	 */
+	isl_int_init(best_norm);
+	isl_int_init(norm);
+	isl_int_init(tmp);
 	for (i = 0; i < bmap->n_eq; ++i) {
+		int j;
 		l = isl_seq_first_non_zero(bmap->eq[i] + o_div + first,
 					    n_div - (first));
 		if (l < 0)
@@ -6491,10 +6849,25 @@ __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 		if (!isl_seq_any_non_zero(bmap->eq[i] + o_div + l + 1,
 					    n_div - (l + 1)))
 			continue;
-		break;
+		isl_int_set_si(norm, 0);
+		for (j = l; j < n_div; ++j) {
+			isl_int_abs(tmp, bmap->eq[i][o_div + j]);
+			isl_int_add(norm, norm, tmp);
+		}
+		if (best_i < 0 || isl_int_lt(norm, best_norm)) {
+			best_i = i;
+			best_l = l;
+			isl_int_set(best_norm, norm);
+		}
 	}
-	if (i >= bmap->n_eq)
+	isl_int_clear(best_norm);
+	isl_int_clear(norm);
+	isl_int_clear(tmp);
+
+	if (best_i < 0)
 		return isl_basic_map_drop_redundant_divs_ineq(bmap);
+	i = best_i;
+	l = best_l;
 
 	ctx = isl_basic_map_get_ctx(bmap);
 	T = isl_mat_alloc(ctx, n_div - l, n_div - l);
@@ -6504,6 +6877,7 @@ __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 	T = isl_mat_normalize_row(T, 0);
 	T = isl_mat_unimodular_complete(T, 1);
 	T = isl_mat_right_inverse(T);
+	T = reduce_unimodular_completion(T);
 
 	for (i = l; i < n_div; ++i)
 		bmap = isl_basic_map_mark_div_unknown(bmap, i);
