@@ -8327,6 +8327,217 @@ static int first_parameter_equality(__isl_keep isl_basic_set *bset)
  * them by the minimal number of variables based on their equalities.
  * This should simplify the parametric integer programming.
  */
+/* Reorder the trailing unknown existential variables of "bset" before
+ * invoking parametric integer programming in isl_basic_set_lexmin_compute_divs.
+ *
+ * Since all unknown existential variables will be projected out, any
+ * permutation of them represents the same set, while PIP's lexicographic
+ * order can be dramatically faster when small-range / large-modulus
+ * wraparound quotients are ordered first.
+ *
+ * Compute each unknown div's integer range width using a single rational
+ * LP tableau and stably sort unknown divs by ascending width (bounded
+ * before unbounded), breaking ties by descending maximum constraint
+ * coefficient.
+ */
+static __isl_give isl_basic_set *order_unknown_divs_for_compute_divs(
+	__isl_take isl_basic_set *bset)
+{
+	isl_ctx *ctx;
+	isl_size total, n_div, v_div;
+	int first, n_unk, i, j;
+	struct isl_tab *tab = NULL;
+	isl_vec *obj = NULL;
+	int *bounded = NULL;
+	isl_int *width = NULL;
+	isl_int *max_c = NULL;
+	isl_int lb, ub, tmp;
+
+	if (!bset || isl_basic_set_plain_is_empty(bset))
+		return bset;
+	if (isl_basic_set_is_rational(bset))
+		return bset;
+
+	bset = isl_basic_set_sort_divs(bset);
+	if (!bset)
+		return NULL;
+	first = isl_basic_set_first_unknown_div(bset);
+	n_div = isl_basic_set_dim(bset, isl_dim_div);
+	if (first < 0 || n_div < 0)
+		return isl_basic_set_free(bset);
+	n_unk = n_div - first;
+	if (n_unk < 2)
+		return bset;
+
+	/* Ensure any divs at positions >= first that depend on earlier unknown
+	 * divs are marked unknown (with their div constraints intact) before
+	 * reordering so we never violate topological div ordering.
+	 */
+	for (i = first; i < n_div; ++i) {
+		if (isl_int_is_zero(bset->div[i][0]))
+			continue;
+		bset = isl_basic_set_extend(bset, 0, 0, 2);
+		bset = isl_basic_set_add_div_constraints(bset, i);
+		bset = isl_basic_map_mark_div_unknown(bset, i);
+		if (!bset)
+			return NULL;
+	}
+
+	ctx = isl_basic_set_get_ctx(bset);
+	total = isl_basic_set_dim(bset, isl_dim_all);
+	v_div = isl_basic_set_var_offset(bset, isl_dim_div);
+	if (total < 0 || v_div < 0)
+		return isl_basic_set_free(bset);
+
+	tab = isl_tab_from_basic_set(bset, 0);
+	if (!tab)
+		return isl_basic_set_free(bset);
+	if (tab->empty) {
+		isl_tab_free(tab);
+		return isl_basic_set_set_to_empty(bset);
+	}
+	if (isl_tab_extend_cons(tab, 1) < 0)
+		goto error;
+
+	obj = isl_vec_alloc(ctx, 1 + total);
+	bounded = isl_calloc_array(ctx, int, n_unk);
+	width = isl_alloc_array(ctx, isl_int, n_unk);
+	max_c = isl_alloc_array(ctx, isl_int, n_unk);
+	if (!obj || !bounded || !width || !max_c) {
+		free(width);
+		free(max_c);
+		width = max_c = NULL;
+		goto error;
+	}
+	for (i = 0; i < n_unk; ++i) {
+		isl_int_init(width[i]);
+		isl_int_init(max_c[i]);
+		isl_int_set_si(width[i], 0);
+		isl_int_set_si(max_c[i], 0);
+	}
+
+	isl_int_init(lb);
+	isl_int_init(ub);
+	isl_int_init(tmp);
+	isl_seq_clr(obj->el, 1 + total);
+
+	for (i = 0; i < n_unk; ++i) {
+		int col = 1 + v_div + first + i;
+		enum isl_lp_result r1, r2;
+		int r;
+
+		for (r = 0; r < bset->n_ineq; ++r) {
+			isl_int_abs(tmp, bset->ineq[r][col]);
+			if (isl_int_gt(tmp, max_c[i]))
+				isl_int_set(max_c[i], tmp);
+		}
+
+		isl_int_set_si(obj->el[col], 1);
+		r1 = isl_tab_min(tab, obj->el, ctx->one, &lb, NULL, 0);
+		if (r1 == isl_lp_error) {
+			isl_int_clear(lb);
+			isl_int_clear(ub);
+			isl_int_clear(tmp);
+			goto error;
+		}
+		if (r1 == isl_lp_empty) {
+			isl_int_clear(lb);
+			isl_int_clear(ub);
+			isl_int_clear(tmp);
+			bset = isl_basic_set_set_to_empty(bset);
+			goto done;
+		}
+
+		isl_int_set_si(obj->el[col], -1);
+		r2 = isl_tab_min(tab, obj->el, ctx->one, &ub, NULL, 0);
+		isl_int_set_si(obj->el[col], 0);
+		if (r2 == isl_lp_error) {
+			isl_int_clear(lb);
+			isl_int_clear(ub);
+			isl_int_clear(tmp);
+			goto error;
+		}
+		if (r2 == isl_lp_empty) {
+			isl_int_clear(lb);
+			isl_int_clear(ub);
+			isl_int_clear(tmp);
+			bset = isl_basic_set_set_to_empty(bset);
+			goto done;
+		}
+
+		if (r1 == isl_lp_ok && r2 == isl_lp_ok) {
+			isl_int_neg(ub, ub);
+			isl_int_sub(width[i], ub, lb);
+			if (isl_int_is_neg(width[i])) {
+				isl_int_clear(lb);
+				isl_int_clear(ub);
+				isl_int_clear(tmp);
+				bset = isl_basic_set_set_to_empty(bset);
+				goto done;
+			}
+			bounded[i] = 1;
+		}
+	}
+
+	isl_int_clear(lb);
+	isl_int_clear(ub);
+	isl_int_clear(tmp);
+
+	/* Stable insertion sort of unknown divs [first .. n_div - 1]. */
+	for (i = 1; i < n_unk; ++i) {
+		for (j = i - 1; j >= 0; --j) {
+			int swap = 0;
+			if (bounded[j + 1] != bounded[j]) {
+				swap = bounded[j + 1] > bounded[j];
+			} else if (bounded[j] && !isl_int_eq(width[j + 1], width[j])) {
+				swap = isl_int_lt(width[j + 1], width[j]);
+			} else if (isl_int_gt(max_c[j + 1], max_c[j])) {
+				swap = 1;
+			}
+			if (!swap)
+				break;
+			bset = isl_basic_map_swap_div(bset, first + j,
+						      first + j + 1);
+			if (!bset)
+				goto error;
+			{
+				int tb = bounded[j];
+				bounded[j] = bounded[j + 1];
+				bounded[j + 1] = tb;
+			}
+			isl_int_swap(width[j], width[j + 1]);
+			isl_int_swap(max_c[j], max_c[j + 1]);
+		}
+	}
+
+done:
+	for (i = 0; i < n_unk; ++i) {
+		isl_int_clear(width[i]);
+		isl_int_clear(max_c[i]);
+	}
+	free(width);
+	free(max_c);
+	free(bounded);
+	isl_vec_free(obj);
+	isl_tab_free(tab);
+	return bset;
+error:
+	if (width) {
+		for (i = 0; i < n_unk; ++i)
+			isl_int_clear(width[i]);
+		free(width);
+	}
+	if (max_c) {
+		for (i = 0; i < n_unk; ++i)
+			isl_int_clear(max_c[i]);
+		free(max_c);
+	}
+	free(bounded);
+	isl_vec_free(obj);
+	isl_tab_free(tab);
+	return isl_basic_set_free(bset);
+}
+
 static __isl_give isl_set *base_compute_divs(__isl_take isl_basic_set *bset)
 {
 	isl_morph *morph1, *morph2;
@@ -8335,8 +8546,10 @@ static __isl_give isl_set *base_compute_divs(__isl_take isl_basic_set *bset)
 
 	if (!bset)
 		return NULL;
-	if (bset->n_eq == 0)
+	if (bset->n_eq == 0) {
+		bset = order_unknown_divs_for_compute_divs(bset);
 		return isl_basic_set_lexmin_compute_divs(bset);
+	}
 
 	morph1 = isl_basic_set_parameter_compression(bset);
 	bset = isl_morph_basic_set(isl_morph_copy(morph1), bset);
@@ -8348,6 +8561,7 @@ static __isl_give isl_set *base_compute_divs(__isl_take isl_basic_set *bset)
 		bset = isl_basic_set_free(bset);
 	bset = isl_basic_set_project_out(bset, isl_dim_set, 0, n);
 
+	bset = order_unknown_divs_for_compute_divs(bset);
 	set = isl_basic_set_lexmin_compute_divs(bset);
 
 	set = isl_morph_set(isl_morph_inverse(morph1), set);
