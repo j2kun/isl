@@ -1855,6 +1855,178 @@ static __isl_give isl_basic_map *check_for_div_constraints(
 	return bmap;
 }
 
+/* Look for pairs of divs u1, u2 (known or unknown) that are each tightly
+ * pinned by opposite inequality pairs with the same modulus d > sum and the
+ * same (or opposite) affine expression f(x) in the remaining variables:
+ *
+ *	-c_k1 <= f(x) + d * u1 <= c_l1   (c_k1 + c_l1 < d)
+ *	-c_k2 <= f(x) + d * u2 <= c_l2   (c_k2 + c_l2 < d)
+ *
+ * Subtracting yields a tight bound on d * (u1 - u2) (or d * (u1 + u2));
+ * if only one integer value (or none) fits, add the equality (or mark empty).
+ */
+static __isl_give isl_basic_map *dedup_divs(
+	__isl_take isl_basic_map *bmap, int *progress)
+{
+	struct isl_constraint_index ci;
+	int k, l, h, i, j;
+	isl_size total;
+	unsigned o_div;
+	isl_int sum, lo, hi, tmp;
+	int *rec_u = NULL, *rec_k = NULL, *rec_l = NULL;
+	int n_rec = 0, cap = 0;
+
+	if (!bmap || isl_basic_map_is_rational(bmap))
+		return bmap;
+	if (bmap->n_div < 2 || bmap->n_ineq < 4)
+		return bmap;
+
+	total = isl_basic_map_dim(bmap, isl_dim_all);
+	if (total < 0)
+		return isl_basic_map_free(bmap);
+	o_div = isl_basic_map_offset(bmap, isl_dim_div);
+
+	if (create_constraint_index(&ci, bmap) < 0)
+		return bmap;
+	for (k = 0; k < bmap->n_ineq; ++k) {
+		h = hash_index(&ci, bmap, k);
+		if (!ci.index[h])
+			ci.index[h] = &bmap->ineq[k];
+	}
+
+	isl_int_init(sum);
+	isl_int_init(lo);
+	isl_int_init(hi);
+	isl_int_init(tmp);
+
+	cap = bmap->n_ineq * bmap->n_div;
+	rec_u = isl_alloc_array(bmap->ctx, int, cap);
+	rec_k = isl_alloc_array(bmap->ctx, int, cap);
+	rec_l = isl_alloc_array(bmap->ctx, int, cap);
+	if (!rec_u || !rec_k || !rec_l)
+		goto error;
+
+	for (k = 0; k < bmap->n_ineq - 1; ++k) {
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		h = hash_index(&ci, bmap, k);
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		if (!ci.index[h])
+			continue;
+		l = ci.index[h] - &bmap->ineq[0];
+		if (l <= k)
+			continue;
+		isl_int_add(sum, bmap->ineq[k][0], bmap->ineq[l][0]);
+		if (!isl_int_is_pos(sum))
+			continue;
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_abs_ge(sum, bmap->ineq[k][o_div + i]))
+				continue;
+			rec_u[n_rec] = i;
+			if (isl_int_is_pos(bmap->ineq[k][o_div + i])) {
+				rec_k[n_rec] = k;
+				rec_l[n_rec] = l;
+			} else {
+				rec_k[n_rec] = l;
+				rec_l[n_rec] = k;
+			}
+			n_rec++;
+		}
+	}
+
+	constraint_index_free(&ci);
+
+	for (i = 0; i < n_rec; ++i) {
+		int u1 = rec_u[i], k1 = rec_k[i], l1 = rec_l[i];
+		for (j = i + 1; j < n_rec; ++j) {
+			int u2 = rec_u[j], k2 = rec_k[j], l2 = rec_l[j];
+			int same = 1, opp = 1;
+			int v;
+
+			if (u1 == u2)
+				continue;
+			if (!isl_int_eq(bmap->ineq[k1][o_div + u1],
+					bmap->ineq[k2][o_div + u2]))
+				continue;
+			if (!isl_int_is_zero(bmap->ineq[k1][o_div + u2]) ||
+			    !isl_int_is_zero(bmap->ineq[k2][o_div + u1]))
+				continue;
+			for (v = 0; v < total; ++v) {
+				if (v == (int)(o_div - 1 + u1) ||
+				    v == (int)(o_div - 1 + u2))
+					continue;
+				if (same && !isl_int_eq(bmap->ineq[k1][1 + v],
+							bmap->ineq[k2][1 + v]))
+					same = 0;
+				if (opp) {
+					isl_int_add(tmp, bmap->ineq[k1][1 + v],
+							 bmap->ineq[k2][1 + v]);
+					if (!isl_int_is_zero(tmp))
+						opp = 0;
+				}
+				if (!same && !opp)
+					break;
+			}
+			if (!same && !opp)
+				continue;
+
+			if (same) {
+				isl_int_add(tmp, bmap->ineq[k1][0], bmap->ineq[l2][0]);
+				isl_int_neg(tmp, tmp);
+				isl_int_cdiv_q(lo, tmp, bmap->ineq[k1][o_div + u1]);
+				isl_int_add(tmp, bmap->ineq[l1][0], bmap->ineq[k2][0]);
+				isl_int_fdiv_q(hi, tmp, bmap->ineq[k1][o_div + u1]);
+			} else {
+				isl_int_add(tmp, bmap->ineq[k1][0], bmap->ineq[k2][0]);
+				isl_int_neg(tmp, tmp);
+				isl_int_cdiv_q(lo, tmp, bmap->ineq[k1][o_div + u1]);
+				isl_int_add(tmp, bmap->ineq[l1][0], bmap->ineq[l2][0]);
+				isl_int_fdiv_q(hi, tmp, bmap->ineq[k1][o_div + u1]);
+			}
+			if (isl_int_gt(lo, hi)) {
+				bmap = isl_basic_map_set_to_empty(bmap);
+				mark_progress(progress);
+				goto done;
+			}
+			if (isl_int_eq(lo, hi)) {
+				int e;
+				bmap = isl_basic_map_extend(bmap, 0, 1, 0);
+				if (!bmap)
+					goto done;
+				e = isl_basic_map_alloc_equality(bmap);
+				if (e < 0) {
+					bmap = isl_basic_map_free(bmap);
+					goto done;
+				}
+				isl_seq_clr(bmap->eq[e], 1 + total);
+				isl_int_neg(bmap->eq[e][0], lo);
+				isl_int_set_si(bmap->eq[e][o_div + u1], 1);
+				isl_int_set_si(bmap->eq[e][o_div + u2], same ? -1 : 1);
+				mark_progress(progress);
+				goto done;
+			}
+		}
+	}
+done:
+	free(rec_u);
+	free(rec_k);
+	free(rec_l);
+	isl_int_clear(sum);
+	isl_int_clear(lo);
+	isl_int_clear(hi);
+	isl_int_clear(tmp);
+	return bmap;
+error:
+	constraint_index_free(&ci);
+	free(rec_u);
+	free(rec_k);
+	free(rec_l);
+	isl_int_clear(sum);
+	isl_int_clear(lo);
+	isl_int_clear(hi);
+	isl_int_clear(tmp);
+	return isl_basic_map_free(bmap);
+}
+
 /* Look for pairs of constraints that have equal or opposite coefficients.
  * For each pair of constraints with equal coefficients, only keep
  * the one which imposes the most stringent constraint, i.e.,
@@ -2179,6 +2351,8 @@ __isl_give isl_basic_map *isl_basic_map_simplify(__isl_take isl_basic_map *bmap)
 		bmap = normalize_divs(bmap, &progress);
 		bmap = isl_basic_map_remove_duplicate_constraints(bmap,
 								&progress, 1);
+		if (!progress)
+			bmap = dedup_divs(bmap, &progress);
 	}
 	return bmap;
 }
