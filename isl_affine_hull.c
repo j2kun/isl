@@ -248,6 +248,69 @@ error:
 	return NULL;
 }
 
+/* Check whether all integer divisions of "bmap" are known and ordered
+ * (each div only refers to earlier variables/divs).
+ */
+static int bmap_has_ordered_known_divs(__isl_keep isl_basic_map *bmap)
+{
+	int d;
+	isl_size v_div, n_div;
+
+	if (!bmap || bmap->n_div == 0 || isl_basic_map_is_rational(bmap))
+		return 0;
+	v_div = isl_basic_map_var_offset(bmap, isl_dim_div);
+	n_div = isl_basic_map_dim(bmap, isl_dim_div);
+	if (v_div < 0 || n_div <= 0)
+		return 0;
+	for (d = 0; d < n_div; ++d) {
+		if (isl_int_is_zero(bmap->div[d][0]))
+			return 0;
+		if (isl_seq_any_non_zero(bmap->div[d] + 2 + v_div + d,
+					 n_div - d))
+			return 0;
+	}
+	return 1;
+}
+
+/* Given an integer point "cand" whose non-div coordinates are set
+ * (and cand->el[0] == 1), evaluate all ordered known divs of "bmap"
+ * into cand->el[1 + v_div .. 1 + dim - 1].
+ */
+static void eval_known_divs(__isl_keep isl_basic_map *bmap,
+	__isl_keep isl_vec *cand)
+{
+	int d;
+	isl_size v_div = isl_basic_map_var_offset(bmap, isl_dim_div);
+	isl_size n_div = isl_basic_map_dim(bmap, isl_dim_div);
+	isl_int val;
+
+	isl_int_init(val);
+	for (d = 0; d < n_div; ++d) {
+		isl_seq_inner_product(bmap->div[d] + 1, cand->el,
+				      1 + v_div + d, &val);
+		isl_int_fdiv_q(cand->el[1 + v_div + d], val, bmap->div[d][0]);
+	}
+	isl_int_clear(val);
+}
+
+/* Check whether integer point "cand" satisfies bmap and lies strictly
+ * on the requested side of "eq" (eq(cand) > 0 if up, eq(cand) < 0 if !up).
+ */
+static int check_outside_candidate(__isl_keep isl_basic_map *bmap,
+	isl_int *eq, int up, __isl_keep isl_vec *cand, unsigned dim)
+{
+	isl_int val;
+	int side_ok;
+
+	isl_int_init(val);
+	isl_seq_inner_product(eq, cand->el, 1 + dim, &val);
+	side_ok = up ? isl_int_is_pos(val) : isl_int_is_neg(val);
+	isl_int_clear(val);
+	if (!side_ok)
+		return 0;
+	return isl_basic_map_contains(bmap, cand) == isl_bool_true;
+}
+
 /* Find an integer point in the set represented by "tab"
  * that lies outside of the equality "eq" e(x) = 0.
  * If "up" is true, look for a point satisfying e(x) - 1 >= 0.
@@ -258,7 +321,10 @@ error:
  * Before solving an ILP problem, we first check if simply
  * adding the normal of the constraint to one of the known
  * integer points in the basic set represented by "tab"
- * yields another point inside the basic set.
+ * yields another point inside the basic set.  When the basic set
+ * has ordered known integer divisions, we also try single-unit steps
+ * in the base coordinates (re-evaluating the known divs) and rounding
+ * the rational LP vertex after adding the cut inequality.
  *
  * The caller of this function ensures that the tableau is bounded or
  * that tab->basis and tab->n_unbounded have been set appropriately.
@@ -270,6 +336,7 @@ static __isl_give isl_vec *outside_point(struct isl_tab *tab, isl_int *eq,
 	struct isl_vec *sample = NULL;
 	struct isl_tab_undo *snap;
 	unsigned dim;
+	int ordered_divs;
 
 	if (!tab)
 		return NULL;
@@ -285,6 +352,28 @@ static __isl_give isl_vec *outside_point(struct isl_tab *tab, isl_int *eq,
 		up ? ctx->one : ctx->negone, eq + 1, dim);
 	if (isl_basic_map_contains(tab->bmap, sample))
 		return sample;
+
+	ordered_divs = bmap_has_ordered_known_divs(tab->bmap);
+	if (ordered_divs && isl_int_is_one(tab->bmap->sample->el[0])) {
+		isl_size n_base = isl_basic_map_var_offset(tab->bmap, isl_dim_div);
+		int k, dir;
+		for (k = 0; k < n_base; ++k) {
+			for (dir = -1; dir <= 1; dir += 2) {
+				isl_seq_cpy(sample->el, tab->bmap->sample->el,
+					    1 + dim);
+				if (dir > 0)
+					isl_int_add_ui(sample->el[1 + k],
+						       sample->el[1 + k], 1);
+				else
+					isl_int_sub_ui(sample->el[1 + k],
+						       sample->el[1 + k], 1);
+				eval_known_divs(tab->bmap, sample);
+				if (check_outside_candidate(tab->bmap, eq, up,
+							    sample, dim))
+					return sample;
+			}
+		}
+	}
 	isl_vec_free(sample);
 	sample = NULL;
 
@@ -299,7 +388,67 @@ static __isl_give isl_vec *outside_point(struct isl_tab *tab, isl_int *eq,
 	if (isl_tab_add_ineq(tab, eq) < 0)
 		goto error;
 
-	sample = isl_tab_sample(tab);
+	if (!tab->empty && ordered_divs) {
+		isl_vec *rat = isl_tab_get_sample_value(tab);
+		if (rat && rat->size == 1 + dim) {
+			if (isl_int_is_one(rat->el[0]) &&
+			    isl_basic_map_contains(tab->bmap, rat) ==
+				isl_bool_true) {
+				sample = rat;
+				rat = NULL;
+			} else if (!isl_int_is_one(rat->el[0])) {
+				isl_size n_base = isl_basic_map_var_offset(
+							tab->bmap, isl_dim_div);
+				isl_vec *cand = isl_vec_alloc(ctx, 1 + dim);
+				isl_int tmp, den2;
+				int mode, k;
+				isl_int_init(tmp);
+				isl_int_init(den2);
+				isl_int_mul_ui(den2, rat->el[0], 2);
+				for (mode = 0; cand && mode < 3; ++mode) {
+					isl_int_set_si(cand->el[0], 1);
+					for (k = 0; k < n_base; ++k) {
+						if (mode == 0)
+							isl_int_fdiv_q(
+								cand->el[1 + k],
+								rat->el[1 + k],
+								rat->el[0]);
+						else if (mode == 1)
+							isl_int_cdiv_q(
+								cand->el[1 + k],
+								rat->el[1 + k],
+								rat->el[0]);
+						else {
+							isl_int_mul_ui(tmp,
+								rat->el[1 + k], 2);
+							isl_int_add(tmp, tmp,
+								rat->el[0]);
+							isl_int_fdiv_q(
+								cand->el[1 + k],
+								tmp, den2);
+						}
+					}
+					eval_known_divs(tab->bmap, cand);
+					isl_seq_inner_product(eq, cand->el,
+							      1 + dim, &tmp);
+					if (!isl_int_is_neg(tmp) &&
+					    isl_basic_map_contains(tab->bmap,
+							cand) == isl_bool_true) {
+						sample = cand;
+						cand = NULL;
+						break;
+					}
+				}
+				isl_int_clear(tmp);
+				isl_int_clear(den2);
+				isl_vec_free(cand);
+			}
+		}
+		isl_vec_free(rat);
+	}
+
+	if (!sample)
+		sample = isl_tab_sample(tab);
 
 	isl_int_add_ui(eq[0], eq[0], 1);
 	if (!up)

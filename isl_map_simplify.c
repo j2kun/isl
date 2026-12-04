@@ -479,6 +479,23 @@ static isl_bool ok_to_eliminate_div(__isl_keep isl_basic_map *bmap, isl_int *eq,
 	if (last_div < 0 || last_div <= div)
 		return isl_bool_true;
 
+	if (!isl_int_is_zero(bmap->div[div][0])) {
+		int n_unk = 0;
+		for (k = 0; k <= last_div; ++k) {
+			if (k == (int)div)
+				continue;
+			if (!isl_int_is_zero(bmap->div[k][0]))
+				continue;
+			if (isl_int_is_zero(eq[1 + v_div + k]))
+				continue;
+			n_unk++;
+			if (n_unk >= 2 ||
+			    isl_int_is_one(eq[1 + v_div + k]) ||
+			    isl_int_is_negone(eq[1 + v_div + k]))
+				return isl_bool_false;
+		}
+	}
+
 	for (k = 0; k <= last_div; ++k) {
 		if (isl_int_is_zero(bmap->div[k][0]))
 			continue;
@@ -1630,14 +1647,89 @@ static isl_bool has_nested_unit_div(__isl_keep isl_basic_map *bmap,
  * Any constraint that would result in an integer division with nested
  * integer divisions and a unit coefficient is therefore also left untouched.
  */
+/* Is the sequence of "len" coefficients "ineq" congruent to "res"
+ * modulo some integer n > "sum", such that replacing "ineq" by
+ * (ineq - res) / n strictly reduces the L1 norm of its variable
+ * coefficients, introduces no new div variables or equality-pivot
+ * variables (which gauss/div-elimination could expand back up), and
+ * does not introduce a unit coefficient on any known integer division?
+ * If so, store this factor in "gcd" and return 1.
+ */
+static int is_generalized_residue(__isl_keep isl_basic_map *bmap,
+	isl_int *res, isl_int *ineq, isl_int sum, unsigned len,
+	unsigned v_div, unsigned n_div, isl_int *gcd)
+{
+	int j, e;
+	isl_int diff, norm_old, norm_new, tmp;
+	int ok = 0;
+
+	isl_int_init(diff);
+	isl_int_set_si(*gcd, 0);
+	for (j = 0; j < len; ++j) {
+		isl_int_sub(diff, ineq[1 + j], res[1 + j]);
+		if (isl_int_is_zero(diff))
+			continue;
+		/* Do not introduce a div variable that was not already in ineq. */
+		if (j >= (int)v_div && isl_int_is_zero(ineq[1 + j]))
+			goto done;
+		isl_int_gcd(*gcd, *gcd, diff);
+		if (isl_int_le(*gcd, sum))
+			goto done;
+	}
+	if (isl_int_is_zero(*gcd))
+		goto done;
+
+	/* Do not introduce a pivot variable of any equality in bmap->eq,
+	 * as isl_basic_map_gauss would substitute it back out and could cycle.
+	 */
+	for (e = 0; e < bmap->n_eq; ++e) {
+		int piv = isl_seq_last_non_zero(bmap->eq[e] + 1, len);
+		if (piv < 0)
+			continue;
+		if (isl_int_is_zero(ineq[1 + piv]) &&
+		    !isl_int_is_zero(res[1 + piv]))
+			goto done;
+	}
+
+	isl_int_init(norm_old);
+	isl_int_init(norm_new);
+	isl_int_init(tmp);
+	isl_int_set_si(norm_old, 0);
+	isl_int_set_si(norm_new, 0);
+	ok = 1;
+	for (j = 0; j < len; ++j) {
+		isl_int_abs(tmp, ineq[1 + j]);
+		isl_int_add(norm_old, norm_old, tmp);
+		isl_int_sub(diff, ineq[1 + j], res[1 + j]);
+		isl_int_abs(diff, diff);
+		isl_int_divexact(tmp, diff, *gcd);
+		isl_int_add(norm_new, norm_new, tmp);
+		if (j >= (int)v_div && j < (int)(v_div + n_div) &&
+		    !isl_int_is_zero(bmap->div[j - v_div][0]) &&
+		    isl_int_is_one(tmp)) {
+			ok = 0;
+			break;
+		}
+	}
+	if (ok && !isl_int_lt(norm_new, norm_old))
+		ok = 0;
+	isl_int_clear(norm_old);
+	isl_int_clear(norm_new);
+	isl_int_clear(tmp);
+done:
+	isl_int_clear(diff);
+	return ok;
+}
+
 static __isl_give isl_basic_map *check_for_residues(
 	__isl_take isl_basic_map *bmap, int k, int l, isl_int sum,
 	int *progress)
 {
 	int i;
-	int p;
+	int p, p_small;
 	isl_ctx *ctx;
-	isl_bool rat;
+	isl_bool rat, k_is_div, l_is_div, divs_known;
+	int allow_gen;
 	isl_size n_ineq, total, v_div, n_div;
 
 	rat = isl_basic_map_is_rational(bmap);
@@ -1656,39 +1748,75 @@ static __isl_give isl_basic_map *check_for_residues(
 
 	ctx = isl_basic_map_get_ctx(bmap);
 	p = isl_seq_last_non_zero(bmap->ineq[k] + 1, total);
+	k_is_div = is_div_constraint(bmap, k, v_div, n_div);
+	l_is_div = is_div_constraint(bmap, l, v_div, n_div);
+	divs_known = isl_basic_map_divs_known(bmap);
+	if (k_is_div < 0 || l_is_div < 0 || divs_known < 0)
+		return isl_basic_map_free(bmap);
+	allow_gen = !((k_is_div || l_is_div) && divs_known);
+	p_small = -1;
+	if (allow_gen) {
+		for (i = total - 1; i >= 0; --i) {
+			if (!isl_int_is_zero(bmap->ineq[k][1 + i]) &&
+			    isl_int_abs_ge(sum, bmap->ineq[k][1 + i])) {
+				p_small = i;
+				break;
+			}
+		}
+	}
 	for (i = 0; i < n_ineq; ++i) {
 		isl_bool skip;
-		int c;
+		int c = -1;
+		int exact = 0;
 
 		if (i == k || i == l)
-			continue;
-		if (isl_int_is_zero(bmap->ineq[i][1 + p]))
 			continue;
 		skip = is_div_constraint(bmap, i, v_div, n_div);
 		if (skip < 0)
 			return isl_basic_map_free(bmap);
 		if (skip)
 			continue;
-		if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[k][1 + p]))
-			c = k;
-		else if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[l][1 + p]))
-			c = l;
-		else
+		if (!isl_int_is_zero(bmap->ineq[i][1 + p])) {
+			if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[k][1 + p]) &&
+			    is_residue(bmap->ineq[k], bmap->ineq[i], sum, total,
+					&ctx->normalize_gcd)) {
+				c = k;
+				exact = 1;
+			} else if (isl_int_eq(bmap->ineq[i][1 + p], bmap->ineq[l][1 + p]) &&
+			    is_residue(bmap->ineq[l], bmap->ineq[i], sum, total,
+					&ctx->normalize_gcd)) {
+				c = l;
+				exact = 1;
+			}
+		}
+		if (c < 0 && p_small >= 0 && !isl_int_is_zero(bmap->ineq[i][1 + p_small])) {
+			if (is_generalized_residue(bmap, bmap->ineq[k],
+				bmap->ineq[i], sum, total, v_div, n_div,
+				&ctx->normalize_gcd) &&
+			    !residue_exceeded(bmap->ineq[i][0], bmap->ineq[k][0],
+				ctx->normalize_gcd, sum))
+				c = k;
+			else if (is_generalized_residue(bmap, bmap->ineq[l],
+				bmap->ineq[i], sum, total, v_div, n_div,
+				&ctx->normalize_gcd) &&
+			    !residue_exceeded(bmap->ineq[i][0], bmap->ineq[l][0],
+				ctx->normalize_gcd, sum))
+				c = l;
+		}
+		if (c < 0)
 			continue;
 
-		if (!is_residue(bmap->ineq[c], bmap->ineq[i], sum, total,
-				&ctx->normalize_gcd))
-			continue;
-
-		skip = has_nested_unit_div(bmap, c, i, v_div, n_div,
-					ctx->normalize_gcd);
-		if (skip < 0)
-			return isl_basic_map_free(bmap);
-		if (skip)
-			continue;
-		if (residue_exceeded(bmap->ineq[i][0], bmap->ineq[c][0],
-				    ctx->normalize_gcd, sum))
-			continue;
+		if (exact) {
+			skip = has_nested_unit_div(bmap, c, i, v_div, n_div,
+						ctx->normalize_gcd);
+			if (skip < 0)
+				return isl_basic_map_free(bmap);
+			if (skip)
+				continue;
+			if (residue_exceeded(bmap->ineq[i][0], bmap->ineq[c][0],
+					    ctx->normalize_gcd, sum))
+				continue;
+		}
 
 		isl_seq_sub(bmap->ineq[i], bmap->ineq[c], 1 + total);
 		bmap = scale_down_inequality(bmap, i, ctx->normalize_gcd,
@@ -1733,7 +1861,7 @@ static __isl_give isl_basic_map *check_for_div_constraints(
 		if (set_div < 0)
 			return isl_basic_map_free(bmap);
 		if (!set_div)
-			break;
+			continue;
 		if (isl_int_is_pos(bmap->ineq[k][total + i]))
 			bmap = set_div_from_lower_bound(bmap, i, k);
 		else
@@ -1742,6 +1870,555 @@ static __isl_give isl_basic_map *check_for_div_constraints(
 		break;
 	}
 	return bmap;
+}
+
+/* Given two opposite inequality constraints "k" and "l" of an integer
+ * basic map with sum = ineq[k][0] + ineq[l][0] > 0:
+ *
+ *	0 <= c_k + a^T x <= sum
+ *
+ * If two or more unknown integer divisions appear in "k" and the gcd g
+ * of their coefficients satisfies g > sum, then splitting every variable
+ * coefficient as a_v = g * q_v + r_v (with 0 <= r_v < g) gives r_v = 0
+ * for every unknown integer division, so:
+ *
+ *	Q(x) = sum_v q_v x_v = floor((c_l - sum_v r_v x_v) / g)
+ *
+ * depends on no unknown integer divisions.  Introduce this known integer
+ * division (or constant if all r_v = 0), add the equality Q(x) = e_new,
+ * and replace g * Q(x) by g * e_new in constraints "k" and "l".
+ * Set *extracted to 1 if a transformation was performed.
+ */
+static __isl_give isl_basic_map *extract_unknown_div_gcd_equality(
+	__isl_take isl_basic_map *bmap, int k, int l, isl_int sum,
+	int *extracted)
+{
+	int i;
+	int n_unk = 0;
+	int any_rem = 0;
+	unsigned o_div;
+	isl_size total;
+	isl_int g, q, r;
+	isl_vec *qv = NULL, *rv = NULL;
+	isl_int ck, cl;
+
+	if (!bmap || isl_basic_map_is_rational(bmap))
+		return bmap;
+	if (bmap->n_div < 2)
+		return bmap;
+
+	o_div = isl_basic_map_offset(bmap, isl_dim_div);
+	total = isl_basic_map_dim(bmap, isl_dim_all);
+	if (total < 0)
+		return isl_basic_map_free(bmap);
+
+	isl_int_init(g);
+	isl_int_set_si(g, 0);
+	for (i = 0; i < bmap->n_div; ++i) {
+		if (!isl_int_is_zero(bmap->div[i][0]))
+			continue;
+		if (isl_int_is_zero(bmap->ineq[k][o_div + i]))
+			continue;
+		n_unk++;
+		isl_int_gcd(g, g, bmap->ineq[k][o_div + i]);
+		if (isl_int_le(g, sum)) {
+			isl_int_clear(g);
+			return bmap;
+		}
+	}
+	if (n_unk < 2 || isl_int_le(g, sum)) {
+		isl_int_clear(g);
+		return bmap;
+	}
+
+	/* Reject if any known div appearing in constraint k depends
+	 * (directly or transitively) on an unknown div.  Otherwise
+	 * e_new or a dependent known div could sort after the unknown
+	 * divs, causing isl_basic_map_gauss to pivot on e_new and cycle.
+	 */
+	{
+		unsigned char *dep_unk;
+		int changed = 1;
+
+		dep_unk = isl_calloc_array(bmap->ctx, unsigned char,
+					   bmap->n_div);
+		if (!dep_unk) {
+			isl_int_clear(g);
+			return isl_basic_map_free(bmap);
+		}
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_is_zero(bmap->div[i][0]))
+				dep_unk[i] = 1;
+		}
+		while (changed) {
+			int j;
+			changed = 0;
+			for (i = 0; i < bmap->n_div; ++i) {
+				if (dep_unk[i])
+					continue;
+				for (j = 0; j < bmap->n_div; ++j) {
+					if (!dep_unk[j])
+						continue;
+					if (!isl_int_is_zero(
+						bmap->div[i][1 + o_div + j])) {
+						dep_unk[i] = 1;
+						changed = 1;
+						break;
+					}
+				}
+			}
+		}
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_is_zero(bmap->div[i][0]))
+				continue;
+			if (dep_unk[i] &&
+			    !isl_int_is_zero(bmap->ineq[k][o_div + i])) {
+				free(dep_unk);
+				isl_int_clear(g);
+				return bmap;
+			}
+		}
+		free(dep_unk);
+	}
+
+	qv = isl_vec_alloc(bmap->ctx, total);
+	rv = isl_vec_alloc(bmap->ctx, total);
+	if (!qv || !rv) {
+		isl_int_clear(g);
+		isl_vec_free(qv);
+		isl_vec_free(rv);
+		return isl_basic_map_free(bmap);
+	}
+	isl_int_init(q);
+	isl_int_init(r);
+	isl_int_init(ck);
+	isl_int_init(cl);
+	isl_int_set(ck, bmap->ineq[k][0]);
+	isl_int_set(cl, bmap->ineq[l][0]);
+	for (i = 0; i < total; ++i) {
+		isl_int_fdiv_q(qv->el[i], bmap->ineq[k][1 + i], g);
+		isl_int_fdiv_r(rv->el[i], bmap->ineq[k][1 + i], g);
+		if (!isl_int_is_zero(rv->el[i]))
+			any_rem = 1;
+	}
+
+	if (!any_rem) {
+		/* Q(x) = floor(c_l / g), valid iff (c_l mod g) <= sum. */
+		isl_int_fdiv_q(q, cl, g);
+		isl_int_fdiv_r(r, cl, g);
+		if (isl_int_gt(r, sum)) {
+			bmap = isl_basic_map_set_to_empty(bmap);
+		} else {
+			int e;
+			bmap = isl_basic_map_extend(bmap, 0, 1, 0);
+			if (!bmap)
+				goto done;
+			e = isl_basic_map_alloc_equality(bmap);
+			if (e < 0) {
+				bmap = isl_basic_map_free(bmap);
+				goto done;
+			}
+			isl_int_neg(bmap->eq[e][0], q);
+			isl_seq_cpy(bmap->eq[e] + 1, qv->el, total);
+			if (k > l) {
+				isl_basic_map_drop_inequality(bmap, k);
+				isl_basic_map_drop_inequality(bmap, l);
+			} else {
+				isl_basic_map_drop_inequality(bmap, l);
+				isl_basic_map_drop_inequality(bmap, k);
+			}
+		}
+		*extracted = 1;
+		goto done;
+	}
+
+	/* Allocate a new known div e_new = floor((c_l - r^T x) / g),
+	 * add equality Q(x) - e_new = 0, and substitute g * Q(x) -> g * e_new
+	 * in inequalities k and l.
+	 */
+	bmap = isl_basic_map_extend(bmap, 1, 1, 2);
+	if (!bmap)
+		goto done;
+	isl_vec_free(bmap->sample);
+	bmap->sample = NULL;
+	{
+		int d, e;
+		d = isl_basic_map_alloc_div(bmap);
+		if (d < 0) {
+			bmap = isl_basic_map_free(bmap);
+			goto done;
+		}
+		for (i = 0; i < bmap->n_eq; ++i)
+			isl_int_set_si(bmap->eq[i][1 + total], 0);
+		for (i = 0; i < bmap->n_ineq; ++i)
+			isl_int_set_si(bmap->ineq[i][1 + total], 0);
+		for (i = 0; i < d; ++i)
+			isl_int_set_si(bmap->div[i][2 + total], 0);
+
+		isl_int_set(bmap->div[d][0], g);
+		isl_int_set(bmap->div[d][1], cl);
+		isl_seq_neg(bmap->div[d] + 2, rv->el, total);
+		isl_int_set_si(bmap->div[d][2 + total], 0);
+
+		e = isl_basic_map_alloc_equality(bmap);
+		if (e < 0) {
+			bmap = isl_basic_map_free(bmap);
+			goto done;
+		}
+		isl_int_set_si(bmap->eq[e][0], 0);
+		isl_seq_cpy(bmap->eq[e] + 1, qv->el, total);
+		isl_int_set_si(bmap->eq[e][1 + total], -1);
+
+		isl_int_set(bmap->ineq[k][0], ck);
+		isl_seq_cpy(bmap->ineq[k] + 1, rv->el, total);
+		isl_int_set(bmap->ineq[k][1 + total], g);
+
+		isl_int_set(bmap->ineq[l][0], cl);
+		isl_seq_neg(bmap->ineq[l] + 1, rv->el, total);
+		isl_int_neg(bmap->ineq[l][1 + total], g);
+
+		bmap = isl_basic_map_add_div_constraints(bmap, d);
+		/* Sort known divs before unknown divs so that
+		 * isl_basic_map_gauss pivots on an unknown div rather than
+		 * substituting e_new back into the inequalities.
+		 */
+		bmap = isl_basic_map_sort_divs(bmap);
+	}
+	*extracted = 1;
+done:
+	isl_int_clear(ck);
+	isl_int_clear(cl);
+	isl_int_clear(q);
+	isl_int_clear(r);
+	isl_int_clear(g);
+	isl_vec_free(qv);
+	isl_vec_free(rv);
+	return bmap;
+}
+
+/* Scan opposite inequality pairs of "bmap" (after standard div detection
+ * and duplicate-div merging have reached fixpoint) for a pair with
+ * >= 2 unknown divs whose coefficients share gcd g > sum, preferring a pair
+ * with a unit quotient coefficient (|a_u| == g) and minimal L1 quotient norm
+ * on the unknown divs.
+ */
+static __isl_give isl_basic_map *extract_unknown_div_gcd_equalities(
+	__isl_take isl_basic_map *bmap, int *progress)
+{
+	struct isl_constraint_index ci;
+	int k, l, h, i;
+	int best_k = -1, best_l = -1, best_unit = 0;
+	unsigned o_div;
+	isl_size total;
+	unsigned char *dep_unk = NULL;
+	isl_int sum, best_sum, g, q_norm, best_norm, tmp;
+	int changed = 1;
+	int extracted = 0;
+
+	if (!bmap || isl_basic_map_is_rational(bmap))
+		return bmap;
+	if (bmap->n_div < 2 || bmap->n_ineq < 2 ||
+	    isl_basic_map_divs_known(bmap))
+		return bmap;
+
+	o_div = isl_basic_map_offset(bmap, isl_dim_div);
+	total = isl_basic_map_dim(bmap, isl_dim_all);
+	if (total < 0)
+		return isl_basic_map_free(bmap);
+
+	/* Mark unknown divs and any known divs transitively depending on
+	 * them so we never create a known div that sorts after unknown divs.
+	 */
+	dep_unk = isl_calloc_array(bmap->ctx, unsigned char, bmap->n_div);
+	if (!dep_unk)
+		return isl_basic_map_free(bmap);
+	for (i = 0; i < bmap->n_div; ++i) {
+		if (isl_int_is_zero(bmap->div[i][0]))
+			dep_unk[i] = 1;
+	}
+	while (changed) {
+		int j;
+		changed = 0;
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (dep_unk[i])
+				continue;
+			for (j = 0; j < bmap->n_div; ++j) {
+				if (!dep_unk[j])
+					continue;
+				if (!isl_int_is_zero(
+					bmap->div[i][1 + o_div + j])) {
+					dep_unk[i] = 1;
+					changed = 1;
+					break;
+				}
+			}
+		}
+	}
+
+	if (create_constraint_index(&ci, bmap) < 0) {
+		free(dep_unk);
+		return bmap;
+	}
+	for (k = 0; k < bmap->n_ineq; ++k) {
+		h = hash_index(&ci, bmap, k);
+		if (!ci.index[h])
+			ci.index[h] = &bmap->ineq[k];
+	}
+
+	isl_int_init(sum);
+	isl_int_init(best_sum);
+	isl_int_init(g);
+	isl_int_init(q_norm);
+	isl_int_init(best_norm);
+	isl_int_init(tmp);
+
+	for (k = 0; k < bmap->n_ineq - 1; ++k) {
+		int n_unk = 0, bad = 0, has_unit = 0;
+
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		h = hash_index(&ci, bmap, k);
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		if (!ci.index[h])
+			continue;
+		l = ci.index[h] - &bmap->ineq[0];
+		if (l <= k)
+			continue;
+		isl_int_add(sum, bmap->ineq[k][0], bmap->ineq[l][0]);
+		if (!isl_int_is_pos(sum))
+			continue;
+
+		isl_int_set_si(g, 0);
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_is_zero(bmap->ineq[k][o_div + i]))
+				continue;
+			if (!isl_int_is_zero(bmap->div[i][0])) {
+				if (dep_unk[i]) {
+					bad = 1;
+					break;
+				}
+				continue;
+			}
+			n_unk++;
+			isl_int_gcd(g, g, bmap->ineq[k][o_div + i]);
+			if (isl_int_le(g, sum)) {
+				bad = 1;
+				break;
+			}
+		}
+		if (bad || n_unk < 2 || isl_int_le(g, sum))
+			continue;
+
+		isl_int_set_si(q_norm, 0);
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (!isl_int_is_zero(bmap->div[i][0]))
+				continue;
+			if (isl_int_is_zero(bmap->ineq[k][o_div + i]))
+				continue;
+			isl_int_abs(tmp, bmap->ineq[k][o_div + i]);
+			if (isl_int_eq(tmp, g))
+				has_unit = 1;
+			isl_int_divexact(tmp, tmp, g);
+			isl_int_add(q_norm, q_norm, tmp);
+		}
+		if (best_k < 0 || has_unit > best_unit ||
+		    (has_unit == best_unit && isl_int_lt(q_norm, best_norm))) {
+			best_k = k;
+			best_l = l;
+			best_unit = has_unit;
+			isl_int_set(best_sum, sum);
+			isl_int_set(best_norm, q_norm);
+		}
+	}
+
+	constraint_index_free(&ci);
+	free(dep_unk);
+
+	if (best_k >= 0) {
+		bmap = extract_unknown_div_gcd_equality(bmap, best_k, best_l,
+							best_sum, &extracted);
+		if (extracted)
+			mark_progress(progress);
+	}
+
+	isl_int_clear(sum);
+	isl_int_clear(best_sum);
+	isl_int_clear(g);
+	isl_int_clear(q_norm);
+	isl_int_clear(best_norm);
+	isl_int_clear(tmp);
+	return bmap;
+}
+
+/* Look for pairs of divs u1, u2 (known or unknown) that are each tightly
+ * pinned by opposite inequality pairs with the same modulus d > sum and the
+ * same (or opposite) affine expression f(x) in the remaining variables:
+ *
+ *	-c_k1 <= f(x) + d * u1 <= c_l1   (c_k1 + c_l1 < d)
+ *	-c_k2 <= f(x) + d * u2 <= c_l2   (c_k2 + c_l2 < d)
+ *
+ * Subtracting yields a tight bound on d * (u1 - u2) (or d * (u1 + u2));
+ * if only one integer value (or none) fits, add the equality (or mark empty).
+ */
+static __isl_give isl_basic_map *dedup_divs(
+	__isl_take isl_basic_map *bmap, int *progress)
+{
+	struct isl_constraint_index ci;
+	int k, l, h, i, j;
+	isl_size total;
+	unsigned o_div;
+	isl_int sum, lo, hi, tmp;
+	int *rec_u = NULL, *rec_k = NULL, *rec_l = NULL;
+	int n_rec = 0, cap = 0;
+
+	if (!bmap || isl_basic_map_is_rational(bmap))
+		return bmap;
+	if (bmap->n_div < 2 || bmap->n_ineq < 4)
+		return bmap;
+
+	total = isl_basic_map_dim(bmap, isl_dim_all);
+	if (total < 0)
+		return isl_basic_map_free(bmap);
+	o_div = isl_basic_map_offset(bmap, isl_dim_div);
+
+	if (create_constraint_index(&ci, bmap) < 0)
+		return bmap;
+	for (k = 0; k < bmap->n_ineq; ++k) {
+		h = hash_index(&ci, bmap, k);
+		if (!ci.index[h])
+			ci.index[h] = &bmap->ineq[k];
+	}
+
+	isl_int_init(sum);
+	isl_int_init(lo);
+	isl_int_init(hi);
+	isl_int_init(tmp);
+
+	cap = bmap->n_ineq * bmap->n_div;
+	rec_u = isl_alloc_array(bmap->ctx, int, cap);
+	rec_k = isl_alloc_array(bmap->ctx, int, cap);
+	rec_l = isl_alloc_array(bmap->ctx, int, cap);
+	if (!rec_u || !rec_k || !rec_l)
+		goto error;
+
+	for (k = 0; k < bmap->n_ineq - 1; ++k) {
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		h = hash_index(&ci, bmap, k);
+		isl_seq_neg(bmap->ineq[k] + 1, bmap->ineq[k] + 1, total);
+		if (!ci.index[h])
+			continue;
+		l = ci.index[h] - &bmap->ineq[0];
+		if (l <= k)
+			continue;
+		isl_int_add(sum, bmap->ineq[k][0], bmap->ineq[l][0]);
+		if (!isl_int_is_pos(sum))
+			continue;
+		for (i = 0; i < bmap->n_div; ++i) {
+			if (isl_int_abs_ge(sum, bmap->ineq[k][o_div + i]))
+				continue;
+			rec_u[n_rec] = i;
+			if (isl_int_is_pos(bmap->ineq[k][o_div + i])) {
+				rec_k[n_rec] = k;
+				rec_l[n_rec] = l;
+			} else {
+				rec_k[n_rec] = l;
+				rec_l[n_rec] = k;
+			}
+			n_rec++;
+		}
+	}
+
+	constraint_index_free(&ci);
+
+	for (i = 0; i < n_rec; ++i) {
+		int u1 = rec_u[i], k1 = rec_k[i], l1 = rec_l[i];
+		for (j = i + 1; j < n_rec; ++j) {
+			int u2 = rec_u[j], k2 = rec_k[j], l2 = rec_l[j];
+			int same = 1, opp = 1;
+			int v;
+
+			if (u1 == u2)
+				continue;
+			if (!isl_int_eq(bmap->ineq[k1][o_div + u1],
+					bmap->ineq[k2][o_div + u2]))
+				continue;
+			if (!isl_int_is_zero(bmap->ineq[k1][o_div + u2]) ||
+			    !isl_int_is_zero(bmap->ineq[k2][o_div + u1]))
+				continue;
+			for (v = 0; v < total; ++v) {
+				if (v == (int)(o_div - 1 + u1) ||
+				    v == (int)(o_div - 1 + u2))
+					continue;
+				if (same && !isl_int_eq(bmap->ineq[k1][1 + v],
+							bmap->ineq[k2][1 + v]))
+					same = 0;
+				if (opp) {
+					isl_int_add(tmp, bmap->ineq[k1][1 + v],
+							 bmap->ineq[k2][1 + v]);
+					if (!isl_int_is_zero(tmp))
+						opp = 0;
+				}
+				if (!same && !opp)
+					break;
+			}
+			if (!same && !opp)
+				continue;
+
+			if (same) {
+				isl_int_add(tmp, bmap->ineq[k1][0], bmap->ineq[l2][0]);
+				isl_int_neg(tmp, tmp);
+				isl_int_cdiv_q(lo, tmp, bmap->ineq[k1][o_div + u1]);
+				isl_int_add(tmp, bmap->ineq[l1][0], bmap->ineq[k2][0]);
+				isl_int_fdiv_q(hi, tmp, bmap->ineq[k1][o_div + u1]);
+			} else {
+				isl_int_add(tmp, bmap->ineq[k1][0], bmap->ineq[k2][0]);
+				isl_int_neg(tmp, tmp);
+				isl_int_cdiv_q(lo, tmp, bmap->ineq[k1][o_div + u1]);
+				isl_int_add(tmp, bmap->ineq[l1][0], bmap->ineq[l2][0]);
+				isl_int_fdiv_q(hi, tmp, bmap->ineq[k1][o_div + u1]);
+			}
+			if (isl_int_gt(lo, hi)) {
+				bmap = isl_basic_map_set_to_empty(bmap);
+				mark_progress(progress);
+				goto done;
+			}
+			if (isl_int_eq(lo, hi)) {
+				int e;
+				bmap = isl_basic_map_extend(bmap, 0, 1, 0);
+				if (!bmap)
+					goto done;
+				e = isl_basic_map_alloc_equality(bmap);
+				if (e < 0) {
+					bmap = isl_basic_map_free(bmap);
+					goto done;
+				}
+				isl_seq_clr(bmap->eq[e], 1 + total);
+				isl_int_neg(bmap->eq[e][0], lo);
+				isl_int_set_si(bmap->eq[e][o_div + u1], 1);
+				isl_int_set_si(bmap->eq[e][o_div + u2], same ? -1 : 1);
+				mark_progress(progress);
+				goto done;
+			}
+		}
+	}
+done:
+	free(rec_u);
+	free(rec_k);
+	free(rec_l);
+	isl_int_clear(sum);
+	isl_int_clear(lo);
+	isl_int_clear(hi);
+	isl_int_clear(tmp);
+	return bmap;
+error:
+	constraint_index_free(&ci);
+	free(rec_u);
+	free(rec_k);
+	free(rec_l);
+	isl_int_clear(sum);
+	isl_int_clear(lo);
+	isl_int_clear(hi);
+	isl_int_clear(tmp);
+	return isl_basic_map_free(bmap);
 }
 
 /* Look for pairs of constraints that have equal or opposite coefficients.
@@ -2068,6 +2745,11 @@ __isl_give isl_basic_map *isl_basic_map_simplify(__isl_take isl_basic_map *bmap)
 		bmap = normalize_divs(bmap, &progress);
 		bmap = isl_basic_map_remove_duplicate_constraints(bmap,
 								&progress, 1);
+		if (!progress)
+			bmap = dedup_divs(bmap, &progress);
+		if (!progress)
+			bmap = extract_unknown_div_gcd_equalities(bmap,
+								&progress);
 	}
 	return bmap;
 }
@@ -5770,16 +6452,367 @@ error:
  * The call to isl_basic_map_simplify makes sure the explicit
  * representation for a_1' is extracted from the equality constraint.
  */
+/* Compute the dot product of columns "a" and "b" of square matrix "T".
+ */
+static void mat_col_dot(__isl_keep isl_mat *T, int a, int b, isl_int *res)
+{
+	int r;
+
+	isl_int_set_si(*res, 0);
+	for (r = 0; r < T->n_row; ++r)
+		isl_int_addmul(*res, T->row[r][a], T->row[r][b]);
+}
+
+/* Subtract q * col[b] from col[a] in matrix "T".
+ */
+static void mat_col_submul(__isl_keep isl_mat *T, int a, int b, isl_int q)
+{
+	int r;
+
+	for (r = 0; r < T->n_row; ++r)
+		isl_int_submul(T->row[r][a], q, T->row[r][b]);
+}
+
+/* Size-reduce column "a" of "T" against column "b" (b != a) using
+ * exact integer nearest-integer rounding.  Return 1 if col[a] changed.
+ */
+static int mat_col_reduce(__isl_keep isl_mat *T, int a, int b)
+{
+	isl_int num, den, num2, den2, q;
+	int changed = 0;
+
+	isl_int_init(num);
+	isl_int_init(den);
+	mat_col_dot(T, b, b, &den);
+	if (isl_int_is_zero(den)) {
+		isl_int_clear(num);
+		isl_int_clear(den);
+		return 0;
+	}
+	mat_col_dot(T, a, b, &num);
+	isl_int_init(num2);
+	isl_int_init(den2);
+	isl_int_init(q);
+	isl_int_mul_ui(num2, num, 2);
+	isl_int_add(num2, num2, den);
+	isl_int_mul_ui(den2, den, 2);
+	isl_int_fdiv_q(q, num2, den2);
+	if (!isl_int_is_zero(q)) {
+		mat_col_submul(T, a, b, q);
+		changed = 1;
+	}
+	isl_int_clear(num);
+	isl_int_clear(den);
+	isl_int_clear(num2);
+	isl_int_clear(den2);
+	isl_int_clear(q);
+	return changed;
+}
+
+/* Return 1 if column "c" of "T" is a standard unit vector (+/- e_r).
+ */
+static int mat_col_is_unit(__isl_keep isl_mat *T, int c)
+{
+	int r, nnz = 0;
+
+	for (r = 0; r < T->n_row; ++r) {
+		if (isl_int_is_zero(T->row[r][c]))
+			continue;
+		if (!isl_int_is_one(T->row[r][c]) &&
+		    !isl_int_is_negone(T->row[r][c]))
+			return 0;
+		nnz++;
+		if (nnz > 1)
+			return 0;
+	}
+	return nnz == 1;
+}
+
+/* Recompute exact integer Gram-Schmidt quantities d[0..m] and
+ * lam[i][j] (0 <= j < i < m) for active columns act[0..m-1] of "T".
+ */
+static void lll_recompute_gs(__isl_keep isl_mat *T, const int *act, int m,
+	isl_int *d, isl_int **lam)
+{
+	int i, j, p;
+	isl_int u, t;
+
+	isl_int_init(u);
+	isl_int_init(t);
+	isl_int_set_si(d[0], 1);
+	for (i = 0; i < m; ++i) {
+		for (j = 0; j <= i; ++j) {
+			mat_col_dot(T, act[i], act[j], &u);
+			for (p = 0; p < j; ++p) {
+				isl_int_mul(u, u, d[p + 1]);
+				isl_int_mul(t, lam[i][p], lam[j][p]);
+				isl_int_sub(u, u, t);
+				isl_int_divexact(u, u, d[p]);
+			}
+			if (j < i)
+				isl_int_set(lam[i][j], u);
+			else
+				isl_int_set(d[i + 1], u);
+		}
+	}
+	isl_int_clear(u);
+	isl_int_clear(t);
+}
+
+/* Compute the maximum absolute entry of matrix "T".
+ */
+static void mat_max_abs(__isl_keep isl_mat *T, isl_int *res)
+{
+	int r, c;
+	isl_int tmp;
+
+	isl_int_init(tmp);
+	isl_int_set_si(*res, 0);
+	for (r = 0; r < T->n_row; ++r) {
+		for (c = 0; c < T->n_col; ++c) {
+			isl_int_abs(tmp, T->row[r][c]);
+			if (isl_int_gt(tmp, *res))
+				isl_int_set(*res, tmp);
+		}
+	}
+	isl_int_clear(tmp);
+}
+
+/* Reduce the active (non-unit) columns of a unimodular completion inverse T
+ * (where v * T = e_0) using unimodular column operations on the active
+ * nullspace columns in 1..k-1 (leaving untouched unit-vector columns in place)
+ * and reducing column 0 modulo those active nullspace columns.
+ *
+ * Only apply the reduction when T has large entries (> 16) and reduction
+ * meaningfully decreases the maximum entry, so already-small sparse
+ * unimodular completions are left untouched.
+ *
+ * This preserves det(T) = +/- 1 and v * T = [1, 0, ..., 0] identically while
+ * keeping the transformed constraints small and well-conditioned.
+ */
+static __isl_give isl_mat *reduce_unimodular_completion(__isl_take isl_mat *T)
+{
+	int k, m, i, j, p, pass, steps;
+	int *act = NULL;
+	isl_int *d = NULL;
+	isl_int **lam = NULL;
+	isl_int max_before, max_after;
+	isl_mat *orig = NULL;
+
+	if (!T || T->n_col <= 1)
+		return T;
+
+	isl_int_init(max_before);
+	mat_max_abs(T, &max_before);
+	if (isl_int_cmp_si(max_before, 16) <= 0) {
+		isl_int_clear(max_before);
+		return T;
+	}
+
+	orig = isl_mat_copy(T);
+	T = isl_mat_cow(T);
+	if (!orig || !T) {
+		isl_int_clear(max_before);
+		isl_mat_free(orig);
+		return isl_mat_free(T);
+	}
+
+	k = T->n_col;
+	act = isl_alloc_array(T->ctx, int, k);
+	if (!act) {
+		isl_int_clear(max_before);
+		isl_mat_free(orig);
+		return isl_mat_free(T);
+	}
+	m = 0;
+	for (j = 1; j < k; ++j) {
+		if (!mat_col_is_unit(T, j))
+			act[m++] = j;
+	}
+	if (m == 0) {
+		free(act);
+		isl_int_clear(max_before);
+		isl_mat_free(orig);
+		return T;
+	}
+
+	/* Exact pairwise reduction on active nullspace columns. */
+	if (m >= 2) {
+		for (pass = 0; pass < 4 * m; ++pass) {
+			int changed = 0;
+			for (i = 0; i < m; ++i) {
+				for (j = 0; j < m; ++j) {
+					if (i == j)
+						continue;
+					if (mat_col_reduce(T, act[i], act[j]))
+						changed = 1;
+				}
+			}
+			if (!changed)
+				break;
+		}
+	}
+
+	/* Exact integer LLL on active nullspace columns for moderate dim. */
+	if (m >= 2 && m <= 10) {
+		isl_int q, num2, den2, lhs, rhs, t;
+		int c = 1;
+
+		d = isl_alloc_array(T->ctx, isl_int, m + 1);
+		lam = isl_calloc_array(T->ctx, isl_int *, m);
+		if (!d || !lam) {
+			free(d);
+			free(lam);
+			d = NULL;
+			lam = NULL;
+			goto lll_cleanup;
+		}
+		for (i = 0; i <= m; ++i)
+			isl_int_init(d[i]);
+		for (i = 0; i < m; ++i) {
+			lam[i] = isl_alloc_array(T->ctx, isl_int, m);
+			if (!lam[i])
+				goto lll_cleanup;
+			for (j = 0; j < m; ++j)
+				isl_int_init(lam[i][j]);
+		}
+
+		isl_int_init(q);
+		isl_int_init(num2);
+		isl_int_init(den2);
+		isl_int_init(lhs);
+		isl_int_init(rhs);
+		isl_int_init(t);
+
+		lll_recompute_gs(T, act, m, d, lam);
+		steps = 0;
+		while (c < m && steps < 128) {
+			/* Size-reduce active column c against c - 1. */
+			isl_int_abs(t, lam[c][c - 1]);
+			isl_int_mul_ui(t, t, 2);
+			if (isl_int_gt(t, d[c])) {
+				isl_int_mul_ui(num2, lam[c][c - 1], 2);
+				isl_int_add(num2, num2, d[c]);
+				isl_int_mul_ui(den2, d[c], 2);
+				isl_int_fdiv_q(q, num2, den2);
+				if (!isl_int_is_zero(q)) {
+					mat_col_submul(T, act[c], act[c - 1], q);
+					isl_int_submul(lam[c][c - 1], q, d[c]);
+					for (p = 0; p < c - 1; ++p)
+						isl_int_submul(lam[c][p], q,
+							       lam[c - 1][p]);
+				}
+			}
+
+			/* Lovasz condition: 4*(d[c+1]*d[c-1] + lam[c][c-1]^2) < 3*d[c]^2 */
+			isl_int_mul(lhs, d[c + 1], d[c - 1]);
+			isl_int_mul(t, lam[c][c - 1], lam[c][c - 1]);
+			isl_int_add(lhs, lhs, t);
+			isl_int_mul_ui(lhs, lhs, 4);
+			isl_int_mul(rhs, d[c], d[c]);
+			isl_int_mul_ui(rhs, rhs, 3);
+			if (isl_int_lt(lhs, rhs)) {
+				T = isl_mat_swap_cols(T, act[c - 1], act[c]);
+				if (!T)
+					break;
+				lll_recompute_gs(T, act, m, d, lam);
+				if (c > 1)
+					c--;
+				steps++;
+			} else {
+				/* Size-reduce against earlier active cols c-2..0. */
+				for (j = c - 2; j >= 0; --j) {
+					isl_int_abs(t, lam[c][j]);
+					isl_int_mul_ui(t, t, 2);
+					if (isl_int_gt(t, d[j + 1])) {
+						isl_int_mul_ui(num2, lam[c][j], 2);
+						isl_int_add(num2, num2, d[j + 1]);
+						isl_int_mul_ui(den2, d[j + 1], 2);
+						isl_int_fdiv_q(q, num2, den2);
+						if (!isl_int_is_zero(q)) {
+							mat_col_submul(T, act[c],
+								       act[j], q);
+							isl_int_submul(lam[c][j],
+								       q, d[j + 1]);
+							for (p = 0; p < j; ++p)
+								isl_int_submul(
+									lam[c][p], q,
+									lam[j][p]);
+						}
+					}
+				}
+				c++;
+			}
+		}
+
+		isl_int_clear(q);
+		isl_int_clear(num2);
+		isl_int_clear(den2);
+		isl_int_clear(lhs);
+		isl_int_clear(rhs);
+		isl_int_clear(t);
+
+lll_cleanup:
+		if (lam) {
+			for (i = 0; i < m; ++i) {
+				if (lam[i]) {
+					for (j = 0; j < m; ++j)
+						isl_int_clear(lam[i][j]);
+					free(lam[i]);
+				}
+			}
+			free(lam);
+		}
+		if (d) {
+			for (i = 0; i <= m; ++i)
+				isl_int_clear(d[i]);
+			free(d);
+		}
+		if (!T) {
+			free(act);
+			isl_int_clear(max_before);
+			isl_mat_free(orig);
+			return NULL;
+		}
+	}
+
+	/* Reduce column 0 against the shortened active nullspace columns. */
+	for (pass = 0; pass < 4 * m; ++pass) {
+		int changed = 0;
+		for (j = 0; j < m; ++j) {
+			if (mat_col_reduce(T, 0, act[j]))
+				changed = 1;
+		}
+		if (!changed)
+			break;
+	}
+
+	free(act);
+	isl_int_init(max_after);
+	mat_max_abs(T, &max_after);
+	isl_int_mul_ui(max_after, max_after, 2);
+	if (isl_int_gt(max_after, max_before)) {
+		isl_mat_free(T);
+		T = orig;
+	} else {
+		isl_mat_free(orig);
+	}
+	isl_int_clear(max_after);
+	isl_int_clear(max_before);
+	return T;
+}
+
 __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 	__isl_take isl_basic_map *bmap)
 {
 	int first;
-	int i;
+	int i, best_i = -1, best_l = -1;
 	unsigned o_div;
 	isl_size n_div;
 	int l;
 	isl_ctx *ctx;
 	isl_mat *T;
+	isl_int best_norm, norm, tmp;
 
 	if (!bmap)
 		return NULL;
@@ -5800,7 +6833,14 @@ __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 	if (n_div < 0)
 		return isl_basic_map_free(bmap);
 
+	/* Pick the equality involving >= 2 unknown divs with the smallest
+	 * L1 norm on the unknown divs so unimodular completion stays small.
+	 */
+	isl_int_init(best_norm);
+	isl_int_init(norm);
+	isl_int_init(tmp);
 	for (i = 0; i < bmap->n_eq; ++i) {
+		int j;
 		l = isl_seq_first_non_zero(bmap->eq[i] + o_div + first,
 					    n_div - (first));
 		if (l < 0)
@@ -5809,10 +6849,25 @@ __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 		if (!isl_seq_any_non_zero(bmap->eq[i] + o_div + l + 1,
 					    n_div - (l + 1)))
 			continue;
-		break;
+		isl_int_set_si(norm, 0);
+		for (j = l; j < n_div; ++j) {
+			isl_int_abs(tmp, bmap->eq[i][o_div + j]);
+			isl_int_add(norm, norm, tmp);
+		}
+		if (best_i < 0 || isl_int_lt(norm, best_norm)) {
+			best_i = i;
+			best_l = l;
+			isl_int_set(best_norm, norm);
+		}
 	}
-	if (i >= bmap->n_eq)
+	isl_int_clear(best_norm);
+	isl_int_clear(norm);
+	isl_int_clear(tmp);
+
+	if (best_i < 0)
 		return isl_basic_map_drop_redundant_divs_ineq(bmap);
+	i = best_i;
+	l = best_l;
 
 	ctx = isl_basic_map_get_ctx(bmap);
 	T = isl_mat_alloc(ctx, n_div - l, n_div - l);
@@ -5822,6 +6877,7 @@ __isl_give isl_basic_map *isl_basic_map_drop_redundant_divs(
 	T = isl_mat_normalize_row(T, 0);
 	T = isl_mat_unimodular_complete(T, 1);
 	T = isl_mat_right_inverse(T);
+	T = reduce_unimodular_completion(T);
 
 	for (i = l; i < n_div; ++i)
 		bmap = isl_basic_map_mark_div_unknown(bmap, i);

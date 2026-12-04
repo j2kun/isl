@@ -1,5 +1,6 @@
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_test.bzl", "cc_test")
 load("@rules_license//rules:license.bzl", "license")
 
 package(
@@ -65,6 +66,7 @@ _C_EXCLUDES = glob(["*imath*"]) + glob(["imath*/**/*"]) + [
     "cat.c",
     "closure.c",
     "codegen.c",
+    "isl_heir_test.c",
     "isl_test.c",
     "isl_test_imath.c",
     "isl_test_int.c",
@@ -76,83 +78,84 @@ _C_EXCLUDES = glob(["*imath*"]) + glob(["imath*/**/*"]) + [
     "schedule.c",
 ]
 
+_PRIVATE_HDRS = [
+    "gitversion.h",
+    "isl_config.h",
+    "isl_config_post.h",
+    "isl_imath.h",
+    "isl_int_sioimath.h",
+    "isl_aff_private.h",
+    "isl_ast_private.h",
+    "isl_ast_build_private.h",
+    "isl_ast_build_expr.h",
+    "isl_ast_graft_private.h",
+    "isl_basis_reduction.h",
+    "isl_bernstein.h",
+    "isl_blk.h",
+    "isl_bound.h",
+    "isl_constraint_private.h",
+    "isl_ctx_private.h",
+    "isl_dim_map.h",
+    "isl_equalities.h",
+    "isl_factorization.h",
+    "isl_hash_private.h",
+    "isl_ilp_private.h",
+    "isl_int.h",
+    "isl_list_macro.h",
+    "isl_list_private.h",
+    "isl_local_private.h",
+    "isl_local.h",
+    "isl_local_space_private.h",
+    "isl_lp_private.h",
+    "isl_map_private.h",
+    "isl_mat_private.h",
+    "isl_maybe_aff.h",
+    "isl_maybe_ast_graft_list.h",
+    "isl_maybe_map.h",
+    "isl_multi_macro.h",
+    "isl_pw_macro.h",
+    "isl_union_macro.h",
+    "isl_morph.h",
+    "isl_id_private.h",
+    "isl_options_private.h",
+    "isl_output_private.h",
+    "isl_point_private.h",
+    "isl_polynomial_private.h",
+    "isl_printer_private.h",
+    "isl_range.h",
+    "isl_reordering.h",
+    "isl_sample.h",
+    "isl_scan.h",
+    "isl_schedule_band.h",
+    "isl_schedule_node_private.h",
+    "isl_schedule_tree.h",
+    "isl_schedule_private.h",
+    "isl_schedule_constraints.h",
+    "isl_scheduler.h",
+    "isl_scheduler_clustering.h",
+    "isl_scheduler_scc.h",
+    "isl_sort.h",
+    "isl_space_private.h",
+    "isl_stream_private.h",
+    "isl_seq.h",
+    "isl_set_to_ast_graft_list.h",
+    "isl_tab.h",
+    "isl_tarjan.h",
+    "isl_union_map_private.h",
+    "isl_union_set_private.h",
+    "isl_val_private.h",
+    "isl_vec_private.h",
+    "isl_vertices_private.h",
+    "isl_yaml.h",
+    "opt_type.h",
+]
+
 cc_library(
     name = "isl",
-    srcs = [
-        # Private header files
-        "gitversion.h",
-        "isl_config.h",
-        "isl_config_post.h",
-        "isl_imath.h",
+    srcs = _PRIVATE_HDRS + [
+        # Core library sources
         "isl_imath.c",
         "isl_int_sioimath.c",
-        "isl_int_sioimath.h",
-        "isl_aff_private.h",
-        "isl_ast_private.h",
-        "isl_ast_build_private.h",
-        "isl_ast_build_expr.h",
-        "isl_ast_graft_private.h",
-        "isl_basis_reduction.h",
-        "isl_bernstein.h",
-        "isl_blk.h",
-        "isl_bound.h",
-        "isl_constraint_private.h",
-        "isl_ctx_private.h",
-        "isl_dim_map.h",
-        "isl_equalities.h",
-        "isl_factorization.h",
-        "isl_hash_private.h",
-        "isl_ilp_private.h",
-        "isl_int.h",
-        "isl_list_macro.h",
-        "isl_list_private.h",
-        "isl_local_private.h",
-        "isl_local.h",
-        "isl_local_space_private.h",
-        "isl_lp_private.h",
-        "isl_map_private.h",
-        "isl_mat_private.h",
-        "isl_maybe_aff.h",
-        "isl_maybe_ast_graft_list.h",
-        "isl_maybe_map.h",
-        "isl_multi_macro.h",
-        "isl_pw_macro.h",
-        "isl_union_macro.h",
-        "isl_morph.h",
-        "isl_id_private.h",
-        "isl_options_private.h",
-        "isl_output_private.h",
-        "isl_point_private.h",
-        "isl_polynomial_private.h",
-        "isl_printer_private.h",
-        "isl_range.h",
-        "isl_reordering.h",
-        "isl_sample.h",
-        "isl_scan.h",
-        "isl_schedule_band.h",
-        "isl_schedule_node_private.h",
-        "isl_schedule_tree.h",
-        "isl_schedule_private.h",
-        "isl_schedule_constraints.h",
-        "isl_scheduler.h",
-        "isl_scheduler_clustering.h",
-        "isl_scheduler_scc.h",
-        "isl_sort.h",
-        "isl_space_private.h",
-        "isl_stream_private.h",
-        "isl_seq.h",
-        "isl_set_to_ast_graft_list.h",
-        "isl_tab.h",
-        "isl_tarjan.h",
-        "isl_union_map_private.h",
-        "isl_union_set_private.h",
-        "isl_val_private.h",
-        "isl_vec_private.h",
-        "isl_vertices_private.h",
-        "isl_yaml.h",
-        "opt_type.h",
-
-        # Core library sources
         "isl_aff.c",
         "isl_aff_map.c",
         "isl_affine_hull.c",
@@ -287,4 +290,80 @@ cc_binary(
     deps = [
         ":isl",
     ],
+)
+
+genrule(
+    name = "isl_srcdir",
+    outs = ["isl_srcdir.c"],
+    cmd = "echo 'static const char *srcdir = \".\";' > $@",
+)
+
+cc_library(
+    name = "isl_internal_hdrs",
+    hdrs = _PRIVATE_HDRS,
+    textual_hdrs = _TEMPLATE_FILES + [":isl_srcdir"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":imath",
+        ":isl",
+    ],
+)
+
+cc_test(
+    name = "isl_test",
+    srcs = ["isl_test.c"],
+    data = glob(["test_inputs/**"]),
+    deps = [
+        ":isl",
+        ":isl_internal_hdrs",
+    ],
+)
+
+cc_test(
+    name = "isl_test_int",
+    size = "small",
+    srcs = ["isl_test_int.c"],
+    deps = [
+        ":isl",
+        ":isl_internal_hdrs",
+    ],
+)
+
+cc_test(
+    name = "isl_test_imath",
+    size = "small",
+    srcs = ["isl_test_imath.c"],
+    deps = [
+        ":isl",
+        ":isl_internal_hdrs",
+    ],
+)
+
+cc_test(
+    name = "isl_test2",
+    size = "small",
+    srcs = ["isl_test2.cc"],
+    deps = [":isl"],
+)
+
+cc_library(
+    name = "isl_test_cpp_generic",
+    textual_hdrs = ["isl_test_cpp-generic.cc"],
+    visibility = ["//visibility:private"],
+)
+
+cc_test(
+    name = "isl_test_cpp",
+    size = "small",
+    srcs = ["isl_test_cpp.cc"],
+    deps = [
+        ":isl",
+        ":isl_test_cpp_generic",
+    ],
+)
+
+cc_test(
+    name = "isl_heir_test",
+    srcs = ["isl_heir_test.c"],
+    deps = [":isl"],
 )
