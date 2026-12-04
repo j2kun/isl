@@ -1,4 +1,4 @@
-name: Bazel Build
+name: Bazel Build and Test
 
 on:
   push:
@@ -20,4 +20,7 @@ jobs:
         sudo mv bazelisk-linux-amd64 /usr/local/bin/bazel
 
     - name: Build all targets
-      run: bazel build //:all
+      run: bazel build --config=ci //:all
+
+    - name: Run all tests
+      run: bazel test --config=ci //:all
