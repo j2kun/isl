@@ -1,6 +1,14 @@
 ## ISL: Integer Set Library
 
-This is a fork of the ISL library (from 0.27), with the following changes:
+This is a fork of the ISL library (from 0.27).
+
+### Changes from ISL
+
+### Initial release
+
+The initial release ([github](https://github.com/j2kun/isl/releases/tag/0.27),
+[bazel](https://registry.bazel.build/modules/isl/0.27)) came with the following
+limited set of changes intended to make the build compatible with bazel
 
 - A bazel build overlay is provided (`bazel build //:isl`).
 - `gmp` is disabled in favor of a vendored copy of `imath`. The result is that
@@ -15,17 +23,17 @@ This is a fork of the ISL library (from 0.27), with the following changes:
 - The various licenses in headers throughout the codebase are collected in
   `LICENSE`.
 
-This makes this fork suitable for a Bazel dependency in the `WORKSPACE` style.
+This makes this fork suitable for a Bazel dependency:
 
 ```
-load("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
-
-git_repository(
-    name = "isl",
-    commit = "99182fd133736a6d93aed83d1224dcd0c97f8c06",
-    remote = "git@github.com:j2kun/isl.git",
-)
+bazel_dep(name = "isl", version = "0.28")
 ```
+
+### Later changes
+
+Changes after the initial release focus on performance improvements for specific
+downstream use cases (https://heir.dev being the primary one). If you don't want
+these changes, pin to `0.27`.
 
 ## Original Readme
 
