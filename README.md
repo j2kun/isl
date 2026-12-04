@@ -26,7 +26,7 @@ limited set of changes intended to make the build compatible with bazel
 This makes this fork suitable for a Bazel dependency:
 
 ```
-bazel_dep(name = "isl", version = "0.27")
+bazel_dep(name = "isl", version = "0.28")
 ```
 
 ### Later changes

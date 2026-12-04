@@ -99,7 +99,7 @@
 #define PACKAGE_NAME "isl"
 
 /* Define to the full name and version of this package. */
-#define PACKAGE_STRING "isl 0.27"
+#define PACKAGE_STRING "isl 0.28"
 
 /* Define to the one symbol short name of this package. */
 #define PACKAGE_TARNAME "isl"
@@ -108,7 +108,7 @@
 #define PACKAGE_URL ""
 
 /* Define to the version of this package. */
-#define PACKAGE_VERSION "0.27"
+#define PACKAGE_VERSION "0.28"
 
 /* The size of `char', as computed by sizeof. */
 /* #undef SIZEOF_CHAR */
@@ -140,6 +140,6 @@
 #define USE_SMALL_INT_OPT
 
 /* Version number of package */
-#define VERSION "0.27"
+#define VERSION "0.28"
 
 #include "isl_config_post.h"

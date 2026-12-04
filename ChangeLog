@@ -1,3 +1,11 @@
+version: 0.28
+date: Fri Dec  4 02:12:13 PM PST 2026
+changes:
+	- performance improvements to div simplification, residue reduction, and unknown-div elimination
+	- add witness fast-path in map_is_subset and known-div probing/LP rounding in outside_point
+	- add win32 guards for isl_config_post.h
+	- add Bazel cc_test targets and HEIR FHE layout test suite
+---
 version: 0.27
 date: Sun Sep  1 12:07:24 PM CEST 2024
 changes:
