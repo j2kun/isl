@@ -7,6 +7,7 @@
  * Computerwetenschappen, Celestijnenlaan 200A, B-3001 Leuven, Belgium
  */
 
+#include "isl_ctx_private.h"
 #include "isl_map_private.h"
 #include "isl_seq.h"
 #include <isl/set.h>
@@ -824,6 +825,201 @@ static isl_bool map_is_singleton_subset(__isl_keep isl_map *map1,
 	return is_subset;
 }
 
+/* Check whether the concrete integer point given by the first
+ * (n_in + n_out) coordinates of "vec" (with vec->el[0] == 1)
+ * belongs to the non-parametric map "map".
+ */
+static isl_bool map_contains_point_vec(__isl_keep isl_map *map,
+	__isl_keep isl_vec *vec)
+{
+	isl_size n_in, n_out;
+	int i, j;
+
+	n_in = isl_map_dim(map, isl_dim_in);
+	n_out = isl_map_dim(map, isl_dim_out);
+	if (n_in < 0 || n_out < 0)
+		return isl_bool_error;
+
+	for (j = 0; j < map->n; ++j) {
+		isl_basic_map *fixed = isl_basic_map_copy(map->p[j]);
+		isl_bool empty;
+
+		for (i = 0; i < n_in; ++i)
+			fixed = isl_basic_map_fix(fixed, isl_dim_in, i,
+						  vec->el[1 + i]);
+		for (i = 0; i < n_out; ++i)
+			fixed = isl_basic_map_fix(fixed, isl_dim_out, i,
+						  vec->el[1 + n_in + i]);
+		empty = isl_basic_map_is_empty(fixed);
+		isl_basic_map_free(fixed);
+		if (empty < 0)
+			return isl_bool_error;
+		if (!empty)
+			return isl_bool_true;
+	}
+
+	return isl_bool_false;
+}
+
+/* Try to quickly disprove map1 <= map2 when map2 has unknown integer
+ * divisions by checking whether a small set of concrete integer witness
+ * points from map1 belong to map2.
+ *
+ * Returns isl_bool_false if a witness in map1 \ map2 is found,
+ * isl_bool_true if all tested witnesses belong to map2 (inconclusive),
+ * or isl_bool_error on error.
+ */
+static isl_bool subset_witness_check(__isl_keep isl_map *map1,
+	__isl_keep isl_map *map2)
+{
+	isl_ctx *ctx;
+	isl_size n_param, n_in, n_out, dim;
+	isl_basic_map *bmap1 = NULL;
+	isl_vec *p1 = NULL, *p2 = NULL, *cand = NULL, *obj = NULL;
+	struct isl_tab *tab = NULL;
+	isl_bool known, ok, in;
+	int i, k;
+
+	known = isl_map_divs_known(map2);
+	if (known < 0)
+		return isl_bool_error;
+	if (known)
+		return isl_bool_true;
+
+	n_param = isl_map_dim(map1, isl_dim_param);
+	n_in = isl_map_dim(map1, isl_dim_in);
+	n_out = isl_map_dim(map1, isl_dim_out);
+	if (n_param < 0 || n_in < 0 || n_out < 0)
+		return isl_bool_error;
+	dim = n_in + n_out;
+	if (n_param > 0 || dim == 0)
+		return isl_bool_true;
+
+	for (i = 0; i < map1->n; ++i) {
+		if (!ISL_F_ISSET(map1->p[i], ISL_BASIC_MAP_EMPTY) &&
+		    map1->p[i]->sample &&
+		    map1->p[i]->sample->size == 1 + dim + map1->p[i]->n_div &&
+		    isl_int_is_one(map1->p[i]->sample->el[0])) {
+			bmap1 = map1->p[i];
+			break;
+		}
+	}
+	if (!bmap1)
+		return isl_bool_true;
+
+	ctx = isl_map_get_ctx(map1);
+
+	/* Witness 1: cached sample point of bmap1. */
+	ok = isl_basic_map_contains(bmap1, bmap1->sample);
+	if (ok < 0)
+		return isl_bool_error;
+	if (ok) {
+		in = map_contains_point_vec(map2, bmap1->sample);
+		if (in <= 0)
+			return in;
+		p1 = isl_vec_copy(bmap1->sample);
+	}
+
+	/* If bmap1 has no local variables, probe a few extreme and interior
+	 * integer points of bmap1 using a single rational LP tableau.
+	 */
+	if (bmap1->n_div > 0) {
+		isl_vec_free(p1);
+		return isl_bool_true;
+	}
+
+	tab = isl_tab_from_basic_map(bmap1, 0);
+	if (!tab || tab->empty || isl_tab_extend_cons(tab, 1) < 0)
+		goto done;
+	obj = isl_vec_alloc(ctx, 1 + dim);
+	if (!obj)
+		goto done;
+
+	/* Probe 2 extreme directions: maximize sum(x_i) and alternating sum. */
+	for (k = 0; k < 2; ++k) {
+		enum isl_lp_result res;
+		isl_int_set_si(obj->el[0], 0);
+		for (i = 0; i < dim; ++i)
+			isl_int_set_si(obj->el[1 + i],
+				       (k == 0 || (i & 1) == 0) ? -1 : 1);
+		res = isl_tab_min(tab, obj->el, ctx->one, NULL, NULL, 0);
+		if (res == isl_lp_error) {
+			in = isl_bool_error;
+			goto out;
+		}
+		if (res != isl_lp_ok)
+			continue;
+		cand = isl_tab_get_sample_value(tab);
+		if (!cand) {
+			in = isl_bool_error;
+			goto out;
+		}
+		if (cand->size == 1 + dim && isl_int_is_one(cand->el[0]) &&
+		    isl_basic_map_contains(bmap1, cand) == isl_bool_true) {
+			in = map_contains_point_vec(map2, cand);
+			if (in <= 0)
+				goto out;
+			if (k == 0 && !p2) {
+				p2 = cand;
+				cand = NULL;
+			}
+		}
+		isl_vec_free(cand);
+		cand = NULL;
+	}
+
+	/* Probe midpoint of p1 and p2. */
+	if (p1 && p2) {
+		cand = isl_vec_alloc(ctx, 1 + dim);
+		if (cand) {
+			isl_int_set_si(cand->el[0], 1);
+			for (i = 0; i < dim; ++i) {
+				isl_int_add(cand->el[1 + i],
+					    p1->el[1 + i], p2->el[1 + i]);
+				isl_int_fdiv_q_ui(cand->el[1 + i],
+						  cand->el[1 + i], 2);
+			}
+			if (isl_basic_map_contains(bmap1, cand) == isl_bool_true) {
+				in = map_contains_point_vec(map2, cand);
+				if (in <= 0)
+					goto out;
+			}
+			isl_vec_free(cand);
+			cand = NULL;
+		}
+	}
+
+	/* Probe one-step neighbors of p1 along the first and last dim. */
+	if (p1) {
+		int dims_to_try[2] = { 0, (int)dim - 1 };
+		int n_try = dim > 1 ? 2 : 1;
+		for (k = 0; k < n_try; ++k) {
+			cand = isl_vec_copy(p1);
+			if (!cand)
+				break;
+			isl_int_add_ui(cand->el[1 + dims_to_try[k]],
+				       cand->el[1 + dims_to_try[k]], 1);
+			if (isl_basic_map_contains(bmap1, cand) == isl_bool_true) {
+				in = map_contains_point_vec(map2, cand);
+				if (in <= 0)
+					goto out;
+			}
+			isl_vec_free(cand);
+			cand = NULL;
+		}
+	}
+
+done:
+	in = isl_bool_true;
+out:
+	isl_vec_free(p1);
+	isl_vec_free(p2);
+	isl_vec_free(cand);
+	isl_vec_free(obj);
+	isl_tab_free(tab);
+	return in;
+}
+
 static isl_bool map_is_subset(__isl_keep isl_map *map1,
 	__isl_keep isl_map *map2)
 {
@@ -862,6 +1058,11 @@ static isl_bool map_is_subset(__isl_keep isl_map *map1,
 	single = isl_map_plain_is_singleton(map1);
 	if (single < 0)
 		return isl_bool_error;
+	if (!rat1 && !rat2) {
+		isl_bool wit = subset_witness_check(map1, map2);
+		if (wit <= 0)
+			return wit;
+	}
 	map2 = isl_map_compute_divs(isl_map_copy(map2));
 	if (single) {
 		is_subset = map_is_singleton_subset(map1, map2);
