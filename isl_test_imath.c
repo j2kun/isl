@@ -69,9 +69,54 @@ int test_imath_internals()
 	return 0;
 }
 
+static int test_imath_small_bounds()
+{
+	mpz_t val;
+	mp_small small;
+	mp_result retval;
+
+	retval = mp_int_init(&val);
+	assert(retval == MP_OK);
+
+	retval = mp_int_set_uvalue(&val, (mp_usmall)MP_SMALL_MAX + 1);
+	assert(retval == MP_OK);
+	retval = mp_int_neg(&val, &val);
+	assert(retval == MP_OK);
+	retval = mp_int_to_int(&val, &small);
+	assert(retval == MP_OK);
+	assert(small == MP_SMALL_MIN);
+
+	retval = mp_int_set_value(&val, MP_SMALL_MIN);
+	assert(retval == MP_OK);
+	retval = mp_int_to_int(&val, &small);
+	assert(retval == MP_OK);
+	assert(small == MP_SMALL_MIN);
+
+	retval = mp_int_sub_value(&val, 1, &val);
+	assert(retval == MP_OK);
+	retval = mp_int_to_int(&val, &small);
+	assert(retval == MP_RANGE);
+
+	retval = mp_int_set_value(&val, MP_SMALL_MAX);
+	assert(retval == MP_OK);
+	retval = mp_int_to_int(&val, &small);
+	assert(retval == MP_OK);
+	assert(small == MP_SMALL_MAX);
+
+	retval = mp_int_add_value(&val, 1, &val);
+	assert(retval == MP_OK);
+	retval = mp_int_to_int(&val, &small);
+	assert(retval == MP_RANGE);
+
+	mp_int_clear(&val);
+	return 0;
+}
+
 int main()
 {
 	if (test_imath_internals() < 0)
+		return -1;
+	if (test_imath_small_bounds() < 0)
 		return -1;
 
 	return 0;
